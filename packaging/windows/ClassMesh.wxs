@@ -58,10 +58,12 @@
                 <Shortcut Id="TeacherStartMenu" Directory="ProgramMenuFolder" Name="ClassMesh Teacher ($(Label))"
                           WorkingDirectory="RoleFolder" Advertise="yes" />
               </File>
+              <RemoveFolder Id="RemoveRoleFolder" Directory="RoleFolder" On="uninstall" />
             </Component>
           <?else?>
             <Component Id="ServiceFiles" Guid="*" Bitness="always64">
               <File Id="ServiceExecutable" Name="classmesh-service.exe" Source="$(ServiceExe)" KeyPath="yes" />
+              <RemoveFolder Id="RemoveRoleFolder" Directory="RoleFolder" On="uninstall" />
             </Component>
             <Component Id="WorkerFiles" Guid="*" Bitness="always64">
               <File Id="WorkerExecutable" Name="classmesh-worker.exe" Source="$(WorkerExe)" KeyPath="yes" />

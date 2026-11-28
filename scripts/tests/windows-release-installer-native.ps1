@@ -94,6 +94,7 @@ $broken = Join-Path ([IO.Path]::GetTempPath()) ("ClassMesh-failed-upgrade-$([gui
 $teacherProduct = '{' + $first.product_codes.Teacher + '}'
 $studentProduct = '{' + $first.product_codes.Student + '}'
 $nextProduct = '{' + $second.product_codes.Teacher + '}'
+$sharedCanary = Join-Path $root 'outside-role-ownership.txt'
 try {
     # An unowned role path must never be adopted or removed.
     $orphan = Join-Path $root 'Teacher'
@@ -104,6 +105,7 @@ try {
     if ([IO.File]::ReadAllText($canary) -cne 'fixture') { throw 'Unowned path was changed' }
     Remove-Item -LiteralPath $canary
     Remove-Item -LiteralPath $orphan
+    [IO.File]::WriteAllText($sharedCanary, 'shared parent fixture')
 
     Invoke-InstallerFixture /i $teacher teacher-fresh
     Assert-InstalledProduct $first Teacher
@@ -135,9 +137,22 @@ try {
     Invoke-InstallerFixture /x $studentProduct student-uninstall
     Invoke-InstallerFixture /x $nextProduct teacher-uninstall
 
-    foreach ($path in @($root, (Join-Path $arpRoot $studentProduct), (Join-Path $arpRoot $nextProduct)) + $shortcuts) {
+    $removed = @(
+        Join-Path $root 'Teacher'
+        Join-Path $root 'Student'
+        Join-Path $arpRoot $studentProduct
+        Join-Path $arpRoot $nextProduct
+    )
+    foreach ($path in $removed + $shortcuts) {
         if (Test-Path -LiteralPath $path) { throw "Installer-owned path survived uninstall: $path" }
     }
+    $remaining = @(Get-ChildItem -LiteralPath $root -Force)
+    if ($remaining.Count -ne 1 -or $remaining[0].FullName -cne $sharedCanary -or
+        [IO.File]::ReadAllText($sharedCanary) -cne 'shared parent fixture') {
+        throw 'Uninstall changed the pre-existing shared directory or left unexpected files'
+    }
+    Remove-Item -LiteralPath $sharedCanary
+    [IO.Directory]::Delete($root, $false)
     Write-Host 'native_windows_installer_lifecycle_passed=true'
 } finally {
     foreach ($product in @($teacherProduct,$nextProduct,$studentProduct)) {

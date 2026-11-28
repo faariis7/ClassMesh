@@ -40,6 +40,12 @@ class InstallerAuthoring(unittest.TestCase):
                          r"SYSTEM\CurrentControlSet\Services\ClassMeshService")
         self.assertEqual(student_guard.get("Name"), "ImagePath")
 
+    def test_cleanup_only_targets_the_empty_role_directory(self):
+        remove = self.package.findall(".//w:RemoveFolder", NS)
+        self.assertEqual(len(remove), 2)
+        self.assertTrue(all(rule.get("Directory") == "RoleFolder" and rule.get("On") == "uninstall"
+                            for rule in remove))
+
     def test_files_and_shortcuts_are_explicitly_owned(self):
         files = {file.get("Name") for file in self.package.findall(".//w:File", NS)}
         self.assertEqual(files, {"classmesh-teacher-ui.exe", "classmesh-service.exe",
