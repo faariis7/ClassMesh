@@ -6,6 +6,9 @@
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="no"
                   DowngradeErrorMessage="A newer or parallel ClassMesh $(Role) version is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <!-- The transaction removes the earlier product after file costing.
+         Stage the exact selected package files even if their PE versions match. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
 
     <Launch Condition="Installed OR (VersionNT64 AND Msix64)"
             Message="ClassMesh requires x64 Windows." />

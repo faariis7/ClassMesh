@@ -13,15 +13,25 @@ $scripts = Join-Path $PSScriptRoot '..'
 . (Join-Path $scripts 'windows-release-installer-build.ps1')
 
 $root = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'classmesh-msi-preflight')).FullName
-$fixture = Join-Path $env:windir 'System32/where.exe'
-$payloads = [ordered]@{ TeacherExe = $fixture; ServiceExe = $fixture; WorkerExe = $fixture; ProvisionerExe = $fixture }
+$firstFixture = Join-Path $env:windir 'System32/where.exe'
+$secondFixture = Join-Path $root 'updated-fixture.exe'
+Copy-Item -LiteralPath $firstFixture -Destination $secondFixture
+# A byte difference outside the PE resources, preserving the embedded FileVersion.
+# The inert test payload is never launched or distributed.
+[IO.File]::AppendAllText($secondFixture, 'ClassMesh Windows Installer fixture')
+if ([Diagnostics.FileVersionInfo]::GetVersionInfo($firstFixture).FileVersion -cne
+    [Diagnostics.FileVersionInfo]::GetVersionInfo($secondFixture).FileVersion) {
+    throw 'The native upgrade fixture must preserve embedded PE FileVersion'
+}
 $names = @{TeacherExe='classmesh-teacher-ui.exe'; ServiceExe='classmesh-service.exe'
     WorkerExe='classmesh-worker.exe'; ProvisionerExe='classmesh-trusted-provision.exe'}
-$evidence = [ordered]@{}
-foreach ($key in $payloads.Keys) { $evidence[$key] = Get-MvpFileEvidence $fixture $names[$key] }
 $source = (Get-Item -LiteralPath (Join-Path $scripts '../packaging/windows/ClassMesh.wxs')).FullName
 $minimum = Get-BuildToolsetVersion
 $directories = foreach ($version in @('0.0.1','0.0.2')) {
+    $fixture = if ($version -ceq '0.0.1') { $firstFixture } else { $secondFixture }
+    $payloads = [ordered]@{ TeacherExe = $fixture; ServiceExe = $fixture; WorkerExe = $fixture; ProvisionerExe = $fixture }
+    $evidence = [ordered]@{}
+    foreach ($key in $payloads.Keys) { $evidence[$key] = Get-MvpFileEvidence $fixture $names[$key] }
     $out = (New-Item -ItemType Directory -Path (Join-Path $root $version)).FullName
     $codes = New-WindowsRoleMsis $Wix $source $out preview $version $minimum $payloads
     Write-MvpNewJson ([ordered]@{
