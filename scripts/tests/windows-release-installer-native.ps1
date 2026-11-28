@@ -71,9 +71,9 @@ function New-RollbackFixture {
         try {
             # Standard MSI Type 19 error action, in a non-distributed fixture only.
             # At this point RemoveExistingProducts has already run inside the transaction.
+            # The MSI already has a CustomAction table for the declarative SetProperty action.
             $tick = [char]96
             $statements = @(
-                "CREATE TABLE ${tick}CustomAction${tick} (${tick}Action${tick} CHAR(72) NOT NULL, ${tick}Type${tick} SHORT NOT NULL, ${tick}Source${tick} CHAR(72), ${tick}Target${tick} CHAR(255) LOCALIZABLE PRIMARY KEY ${tick}Action${tick})",
                 "INSERT INTO ${tick}CustomAction${tick} (${tick}Action${tick}, ${tick}Type${tick}, ${tick}Target${tick}) VALUES ('FixtureRollback', 19, 'ClassMesh rollback fixture')",
                 "INSERT INTO ${tick}InstallExecuteSequence${tick} (${tick}Action${tick}, ${tick}Sequence${tick}) VALUES ('FixtureRollback', 6500)"
             )
