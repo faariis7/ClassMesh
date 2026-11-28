@@ -2370,13 +2370,16 @@ mod tests {
         let session = context.control_session_id;
         app.set_teacher_interaction_context(context);
         app.apply_presentation_update(session, PresentationUiStatus::PreparingReceiver.into());
-        app.apply_presentation_update(session + 1, PresentationUiStatus::Sending.into());
+        let stale = PresentationUiStatus::Capture(
+            crate::presentation_view::PresentationEgress::Sent(Instant::now()),
+        );
+        app.apply_presentation_update(session + 1, stale.into());
         assert_eq!(
             app.presentation_status,
             Some(PresentationUiStatus::PreparingReceiver)
         );
         app.disconnect_preserving_command_history();
-        app.apply_presentation_update(session, PresentationUiStatus::Sending.into());
+        app.apply_presentation_update(session, stale.into());
         assert_eq!(
             app.presentation_status,
             Some(PresentationUiStatus::Disconnected)
