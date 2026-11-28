@@ -252,3 +252,7 @@ ClassMesh should not move to broad classroom UI development until:
 - at least one hardware H.264 path passes 1080p30 motion validation;
 - one-to-one streaming stays below the initial <100 ms healthy-LAN target without accumulating delay;
 - multi-client fan-out has measured evidence for the selected wired and Wi-Fi strategies.
+
+## M5 installer qualification
+
+Use the [Windows M5 guide](WINDOWS_M5_INSTALLER.md) for managed staging, signed package verification and disposable lifecycle tests. Protected Service activation and Worker authentication still require the separate guarded acceptance procedure.

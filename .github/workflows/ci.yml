@@ -62,6 +62,17 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Preflight native MSI behavior with disposable PE fixtures
+        shell: pwsh
+        env:
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          $toolDir = Join-Path $env:RUNNER_TEMP 'classmesh-wix'
+          dotnet tool install wix --version 5.0.2 --tool-path $toolDir
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned WiX installation failed' }
+          $env:GITHUB_SHA = (git rev-parse HEAD)
+          ./scripts/tests/windows-release-installer-preflight.ps1 -Wix (Join-Path $toolDir 'wix.exe')
+
       # Read-only Python stdlib regression check, before expensive builds.
       - name: Test CI timing report helper
         run: python -B -m unittest discover -s scripts/tests -p test_ci_timing_report.py
@@ -202,6 +213,15 @@ jobs:
           New-Item -ItemType Directory -Path phase6f-bundle/protected-lab | Out-Null
           Copy-Item target/release/classmesh-service.exe phase6f-bundle/protected-lab/
           Copy-Item target/release/classmesh-trusted-provision.exe phase6f-bundle/protected-lab/
+          $env:GITHUB_SHA = (git rev-parse HEAD)
+          . .\scripts\windows-mvp-common.ps1
+          $context = Get-MvpCiContext (Get-Location).Path
+          $receipt = [ordered]@{profile = 'experimental-trusted-policy'; files = @(
+            Get-MvpFileEvidence 'phase6f-bundle/protected-lab/classmesh-service.exe' 'classmesh-service.exe'
+            Get-MvpFileEvidence 'phase6f-bundle/protected-lab/classmesh-trusted-provision.exe' 'classmesh-trusted-provision.exe'
+          )}
+          foreach ($property in $context.PSObject.Properties) { $receipt[$property.Name] = $property.Value }
+          Write-MvpNewJson $receipt (Join-Path $env:RUNNER_TEMP 'classmesh-protected-service-receipt.json')
 
       - name: Build Phase 12B4 Service qualification binary
         shell: pwsh
@@ -792,6 +812,62 @@ jobs:
             windows-mvp-output/release-candidate.json
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'pull_request' && 30 || 60 }}
+
+      - name: Test installer authoring and signed update fixture
+        shell: pwsh
+        run: |
+          python scripts/tests/windows-release-installer.py
+          if ($LASTEXITCODE -ne 0) { throw 'MSI authoring regression failed' }
+          ./scripts/tests/windows-release-manifest.ps1
+
+      - name: Build exact-head Windows x64 Preview installers
+        shell: pwsh
+        env:
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          $toolDir = Join-Path $env:RUNNER_TEMP 'classmesh-wix'
+          $env:GITHUB_SHA = (git rev-parse HEAD)
+          $index = 'windows-mvp-output/classmesh-windows-mvp-x64/mvp-bundle-index.json'
+          $inputs = @{
+            BundleDir = (Split-Path $index)
+            BundleIndexSha256 = (Get-FileHash -LiteralPath $index).Hash
+            ProtectedDir = 'phase6f-bundle/protected-lab'
+            ProtectedReceipt = (Join-Path $env:RUNNER_TEMP 'classmesh-protected-service-receipt.json')
+            Channel = 'preview'
+            Wix = (Join-Path $toolDir 'wix.exe')
+          }
+          $sequence = [long]$env:GITHUB_RUN_NUMBER
+          ./scripts/windows-release-installer.ps1 @inputs -ReleaseSequence $sequence -Version "0.0.$sequence" -OutputDir windows-msi-output
+          # A second version exists only in the disposable runner for upgrade and rollback tests.
+          $next = $sequence + 1
+          ./scripts/windows-release-installer.ps1 @inputs -ReleaseSequence $next -Version "0.0.$next" -OutputDir windows-msi-upgrade-fixture
+          Get-ChildItem -LiteralPath windows-msi-output -Filter '*.msi' | ForEach-Object {
+            & $inputs.Wix msi validate $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "MSI database validation failed: $($_.Name)" }
+          }
+
+      - name: Qualify native Windows Installer lifecycle in the disposable runner
+        shell: pwsh
+        run: ./scripts/tests/windows-release-installer-native.ps1 -PackageDir windows-msi-output -UpgradeDir windows-msi-upgrade-fixture -LogDir windows-msi-qualification-logs
+
+      - name: Upload MSI qualification logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: classmesh-windows-msi-qualification-logs
+          path: |
+            windows-msi-qualification-logs/
+            ${{ runner.temp }}/classmesh-msi-preflight/logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload unsigned Preview installers and inventories
+        uses: actions/upload-artifact@v4
+        with:
+          name: classmesh-windows-preview-msi-x64-unsigned
+          path: windows-msi-output/
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Stage Phase 12B4 system-action qualification bundle
         shell: pwsh

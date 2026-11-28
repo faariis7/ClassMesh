@@ -15,6 +15,8 @@ pub mod monitoring;
 pub mod monitoring_promotion;
 #[cfg(any(windows, test))]
 mod presentation_control;
+#[cfg(any(windows, test))]
+mod presentation_retirement;
 pub mod presentation_view;
 pub mod receiver_playback_diagnostics;
 pub mod receiver_playback_session;

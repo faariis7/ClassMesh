@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc::{Receiver, SyncSender, sync_channel},
+    mpsc::{SyncSender, sync_channel},
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -57,9 +57,10 @@ use crate::{
     TeacherVideoEngineDirective, TeacherVideoEngineLifecycle,
     connected_command::{TeacherCommandSender, TeacherControlRoute, verify_current_student},
     presentation_control::{PresentationControl, PresentationReply},
+    presentation_retirement::wait_for_sender_retirement,
     presentation_view::{
-        PresentationBindingView, PresentationRuntimeSnapshot, PresentationUiStatus,
-        PresentationUpdate,
+        PresentationBindingView, PresentationEgress, PresentationRuntimeSnapshot,
+        PresentationUiStatus, PresentationUpdate,
     },
     ui_shell::{TeacherPresentationUiAction, apply_presentation_ui_action},
 };
@@ -294,23 +295,14 @@ impl InstalledPresentation {
     /// Disconnect retires the key and local sender before another connection can run.
     pub(crate) async fn retire(&mut self) -> io::Result<()> {
         self.active = None;
-        let Some(worker) = self.worker.take() else {
+        let Some(worker) = &self.worker else {
             return Ok(());
         };
         worker.cancel();
-        let wait = async {
-            while !worker.thread.is_finished() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        tokio::time::timeout(REPLY_DEADLINE, wait)
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Local presentation sender did not retire in time",
-                )
-            })?;
+        // Keep ownership across the wait. A timeout is terminal for this bridge,
+        // so a stuck native capture thread cannot overlap a replacement sender.
+        wait_for_sender_retirement(REPLY_DEADLINE, || worker.thread.is_finished()).await?;
+        let worker = self.worker.take().expect("retired worker was present");
         let _ = worker
             .thread
             .join()
@@ -639,7 +631,7 @@ impl InstalledPresentation {
                 "Timed out awaiting the exact presentation response",
             ));
         }
-        let Some(worker) = &self.worker else {
+        let Some(worker) = &mut self.worker else {
             return Ok(None);
         };
         if worker.thread.is_finished() {
@@ -684,7 +676,11 @@ impl InstalledPresentation {
         if worker.cancelled.load(Ordering::Acquire) {
             return Ok(None);
         }
-        Ok(worker.snapshots.try_recv().ok())
+        if worker.snapshots.has_changed().unwrap_or(false) {
+            Ok(worker.snapshots.borrow_and_update().clone())
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -736,7 +732,7 @@ impl PresentationWriter<'_> {
 
 struct PresentationWorker {
     cancelled: Arc<AtomicBool>,
-    snapshots: Receiver<PresentationUpdate>,
+    snapshots: tokio::sync::watch::Receiver<Option<PresentationUpdate>>,
     keyframes: SyncSender<PresentationKeyframeRequest>,
     recovery: PresentationRecoveryCoordinator,
     started: Instant,
@@ -757,7 +753,7 @@ impl PresentationWorker {
         let clock = Arc::clone(&route.clock);
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
-        let (events, snapshots) = sync_channel(1);
+        let (events, snapshots) = tokio::sync::watch::channel(None);
         let (keyframes, requests) = sync_channel(1);
         let recovery =
             PresentationRecoveryCoordinator::for_stream(binding.stream_id).map_err(error)?;
@@ -808,7 +804,7 @@ impl PresentationWorker {
                 .map_err(error)?;
                 let mut publish = Instant::now();
                 let mut retry_at = publish;
-                let mut is_sending = false;
+                let mut egress = PresentationEgress::Idle;
                 while is_current() {
                     let next_tick = Instant::now() + period;
                     if let Ok(request) = requests.try_recv() {
@@ -835,10 +831,25 @@ impl PresentationWorker {
                             else {
                                 break;
                             };
-                            is_sending |= delivery.sent.is_some()
+                            let now = Instant::now();
+                            let sent = delivery.sent.is_some()
                                 || delivery.unicast_deliveries.iter().any(|delivery| {
                                     matches!(delivery, ProtectedUnicastFanoutDelivery::Sent { .. })
                                 });
+                            let blocked = delivery.backpressure_drop.is_some()
+                                || delivery.unicast_deliveries.iter().any(|delivery| {
+                                    matches!(
+                                        delivery,
+                                        ProtectedUnicastFanoutDelivery::DroppedBackpressure { .. }
+                                    )
+                                });
+                            if blocked {
+                                egress = PresentationEgress::Backpressure(now);
+                            } else if sent {
+                                egress = PresentationEgress::Sent(now);
+                            } else if egress == PresentationEgress::Recovering {
+                                egress = PresentationEgress::Idle;
+                            }
                             if let Some(ProtectedUnicastFanoutDelivery::Failed {
                                 error: cause,
                                 ..
@@ -848,11 +859,15 @@ impl PresentationWorker {
                                 return Err(error(cause));
                             }
                         }
-                        CaptureStep::NoFrame => {}
+                        CaptureStep::NoFrame => {
+                            if egress == PresentationEgress::Recovering {
+                                egress = PresentationEgress::Idle;
+                            }
+                        }
                         CaptureStep::RetryAfter { delay_ms, .. } => {
                             lifecycle.reset_capture_pipeline();
-                            is_sending = false;
-                            let _ = events.try_send(PresentationUiStatus::RecoveringCapture.into());
+                            egress = PresentationEgress::Recovering;
+                            events.send_replace(Some(PresentationUiStatus::Capture(egress).into()));
                             retry_at = Instant::now() + Duration::from_millis(delay_ms);
                         }
                         CaptureStep::Suspended(reason) | CaptureStep::Failed(reason) => {
@@ -860,14 +875,10 @@ impl PresentationWorker {
                         }
                     }
                     if Instant::now() >= publish {
-                        let _ = events.try_send(PresentationUpdate {
-                            status: if is_sending {
-                                PresentationUiStatus::Sending
-                            } else {
-                                PresentationUiStatus::StartingCapture
-                            },
+                        events.send_replace(Some(PresentationUpdate {
+                            status: PresentationUiStatus::Capture(egress.at(Instant::now())),
                             snapshot: Some(lifecycle.presentation_snapshot()),
-                        });
+                        }));
                         publish = Instant::now() + Duration::from_millis(500);
                     }
                     thread::sleep(next_tick.saturating_duration_since(Instant::now()));

@@ -45,6 +45,29 @@ pub struct PresentationViewState {
     pub metrics: PresentationMetricsView,
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentationEgress {
+    Idle,
+    Sent(std::time::Instant),
+    Backpressure(std::time::Instant),
+    Recovering,
+}
+
+#[cfg(any(windows, test))]
+impl PresentationEgress {
+    pub(crate) fn at(self, now: std::time::Instant) -> Self {
+        match self {
+            Self::Sent(at) | Self::Backpressure(at)
+                if now.saturating_duration_since(at) >= std::time::Duration::from_secs(2) =>
+            {
+                Self::Idle
+            }
+            _ => self,
+        }
+    }
+}
+
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentationUiStatus {
@@ -54,15 +77,14 @@ pub enum PresentationUiStatus {
     InstallingKey,
     PreparingReceiver,
     StartingCapture,
-    Sending,
-    RecoveringCapture,
+    Capture(PresentationEgress),
     Stopping,
     Failed(&'static str),
     Disconnected,
 }
 
 #[cfg(windows)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PresentationUpdate {
     pub status: PresentationUiStatus,
     pub snapshot: Option<PresentationRuntimeSnapshot>,
@@ -154,6 +176,34 @@ impl TeacherPresentationViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_egress_expires_and_backpressure_recovery_and_restart_replace_it() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut egress = PresentationEgress::Idle;
+        assert_eq!(egress.at(now), PresentationEgress::Idle);
+        egress = PresentationEgress::Sent(now);
+        assert_eq!(egress.at(now + Duration::from_secs(1)), egress);
+        assert_eq!(
+            egress.at(now + Duration::from_secs(2)),
+            PresentationEgress::Idle
+        );
+        let blocked = PresentationEgress::Backpressure(now + Duration::from_secs(1));
+        assert_eq!(blocked.at(now + Duration::from_secs(2)), blocked);
+        assert_eq!(
+            blocked.at(now + Duration::from_secs(3)),
+            PresentationEgress::Idle
+        );
+        assert_eq!(
+            PresentationEgress::Recovering.at(now + Duration::from_secs(5)),
+            PresentationEgress::Recovering
+        );
+        assert_eq!(
+            PresentationEgress::Idle.at(now + Duration::from_secs(5)),
+            PresentationEgress::Idle
+        );
+    }
 
     fn active_snapshot(encoded_frames: u64) -> PresentationRuntimeSnapshot {
         PresentationRuntimeSnapshot {

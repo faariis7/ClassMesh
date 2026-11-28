@@ -1,3 +1,9 @@
+## Windows M5 candidate
+
+The candidate implements role-specific native Windows MSI authoring, independent preview/stable installation identities, and a signed release manifest and discovery CLI. The Windows workflow records executable hashes and Cargo inventories and exercises installation lifecycle in an isolated hosted runner. Program Files staging leaves protected activation with the existing Service qualification procedure. The Teacher now expires recent egress and pressure labels, and the retirement test covers a native sender that remains pending at its deadline.
+
+Portable test evidence covers egress freshness, retirement timeout, manifest signature and pin, checksum mismatch, channel and sequence rejection, file tamper and unsecured discovery rejection. The [Windows M5 guide](WINDOWS_M5_INSTALLER.md) tracks native installer evidence separately from protected activation and physical classroom acceptance.
+
 ## Installed Teacher recovery implementation
 
 Installed Teacher reauthenticates after recoverable transport loss. Local

@@ -2,7 +2,7 @@ use eframe::egui;
 
 use classmesh_protocol::control_wire::MediaTransport;
 
-use crate::presentation_view::{PresentationUiStatus, PresentationViewState};
+use crate::presentation_view::{PresentationEgress, PresentationUiStatus, PresentationViewState};
 use crate::ui_shell::{TeacherUiMessage, media_label};
 
 pub fn show_presentation(
@@ -90,8 +90,14 @@ fn status_text(status: PresentationUiStatus) -> &'static str {
             "Waiting for the Student Worker to start receiving."
         }
         PresentationUiStatus::StartingCapture => "Starting Teacher capture and encoding.",
-        PresentationUiStatus::Sending => "Sending protected video to the Student.",
-        PresentationUiStatus::RecoveringCapture => "Recovering Teacher screen capture.",
+        PresentationUiStatus::Capture(egress) => match egress.at(std::time::Instant::now()) {
+            PresentationEgress::Sent(_) => "Recently sent protected video to the Student.",
+            PresentationEgress::Idle => "Capture is ready. No recent video was sent.",
+            PresentationEgress::Backpressure(_) => {
+                "The network sender is dropping video under load."
+            }
+            PresentationEgress::Recovering => "Recovering Teacher screen capture.",
+        },
         PresentationUiStatus::Stopping => "Stopping the presentation and waiting for cleanup.",
         PresentationUiStatus::Disconnected => "Student disconnected. See the connection status.",
     }

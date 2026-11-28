@@ -270,6 +270,8 @@ Do not add an unrestricted remote-shell primitive as a convenience feature.
 
 ## Phase 13 — Installer, update and recovery
 
+The Windows M5 candidate adds role-specific MSI staging and signed update discovery. See the [installer qualification and release gates](WINDOWS_M5_INSTALLER.md) and the [separate commercial foundation](COMMERCIAL_DEPLOYMENT_FOUNDATION.md).
+
 Implement:
 
 - Windows installer;
