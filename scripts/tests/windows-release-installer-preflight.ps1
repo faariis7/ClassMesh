@@ -39,7 +39,7 @@ $directories = foreach ($version in @('0.0.1','0.0.2')) {
         product_codes=$codes; payloads=$evidence
     }) (Join-Path $out 'release-installers.json')
     foreach ($package in Get-ChildItem -LiteralPath $out -Filter '*.msi') {
-        & $Wix msi validate $package.FullName
+        & $Wix msi validate $package.FullName | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Fixture MSI database validation failed: $($package.Name)" }
     }
     $out

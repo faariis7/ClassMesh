@@ -23,6 +23,14 @@ class InstallerAuthoring(unittest.TestCase):
         self.assertIsNone(upgrade.get("AllowDowngrades"))
         self.assertIsNotNone(upgrade.get("DowngradeErrorMessage"))
 
+    def test_exact_files_replace_only_during_major_upgrade(self):
+        reinstall = self.package.find("w:SetProperty[@Id='REINSTALLMODE']", NS)
+        self.assertIsNotNone(reinstall)
+        self.assertEqual(reinstall.get("Before"), "CostInitialize")
+        self.assertEqual(reinstall.get("Condition"), "WIX_UPGRADE_DETECTED AND NOT Installed")
+        self.assertIn("a", reinstall.get("Value"))
+        self.assertIsNone(self.package.find("w:Property[@Id='REINSTALLMODE']", NS))
+
     def test_installer_has_no_runtime_activation_or_recursive_cleanup(self):
         for instruction in ("ServiceInstall", "ServiceControl", "CustomAction",
                             "RemoveRegistryKey", "RemoveFile", "Permission", "PermissionEx"):

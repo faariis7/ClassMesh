@@ -8,7 +8,8 @@
     <MediaTemplate EmbedCab="yes" />
     <!-- The transaction removes the earlier product after file costing.
          Stage the exact selected package files even if their PE versions match. -->
-    <Property Id="REINSTALLMODE" Value="amus" />
+    <SetProperty Id="REINSTALLMODE" Value="amus" Before="CostInitialize" Sequence="both"
+                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
 
     <Launch Condition="Installed OR (VersionNT64 AND Msix64)"
             Message="ClassMesh requires x64 Windows." />
