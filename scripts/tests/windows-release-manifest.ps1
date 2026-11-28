@@ -49,6 +49,7 @@ try {
     $pin = Get-Sha256Hex -Bytes $certificate.RawData
     & $release -Mode Verify -Directory $temp -Channel preview -TrustedSignerSha256 $pin -MinimumSequence 2
     Assert-Rejected { & $release -Mode Verify -Directory $temp -Channel preview -TrustedSignerSha256 ('1' * 64) -MinimumSequence 2 } 'trusted pin'
+    & $release -Mode verify -Directory $temp -Channel pReViEw -TrustedSignerSha256 $pin -MinimumSequence 2
     Assert-Rejected { & $release -Mode Verify -Directory $temp -Channel stable -TrustedSignerSha256 $pin -MinimumSequence 2 } 'channel'
     Assert-Rejected { & $release -Mode Verify -Directory $temp -Channel preview -TrustedSignerSha256 $pin -MinimumSequence 3 } 'rollback'
     Assert-Rejected { & $release -Mode Sign -Directory $temp -Channel preview -SigningCertificate $certificate } 'already exists'

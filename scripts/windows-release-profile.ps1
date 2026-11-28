@@ -1,5 +1,5 @@
 $InstallerReleaseFiles = @('ClassMeshTeacher-x64.msi','ClassMeshStudent-x64.msi',
-    'Cargo.lock','fuzz-Cargo.lock','release-installers.json')
+    'Cargo.lock','fuzz-Cargo.lock','release-installers.json','RELEASE_NOTES.md')
 
 function Assert-InstallerVersion {
     param([string]$Version)
@@ -19,7 +19,7 @@ function Get-InstallerRoleProfile {
         'stable-Teacher' = '807a59d3-dd9e-4ac1-b841-594031ec252e'
         'stable-Student' = '2a2554ef-f2ac-4f0a-831d-2379dfaed62d'
     }
-    if ($Channel -ceq 'preview') {
+    if ($Channel -eq 'preview') {
         return @{ UpgradeCode = $identity["$Channel-$Role"]; Label = 'Preview'; InstallRoot = 'ClassMesh Preview' }
     }
     @{ UpgradeCode = $identity["$Channel-$Role"]; Label = 'Stable'; InstallRoot = 'ClassMesh' }
@@ -40,7 +40,7 @@ function Test-InstalledRolePayload {
     $profile = Get-InstallerRoleProfile $Receipt.channel $Role
     $programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
     $root = (Get-MvpBundleDirectory (Join-Path $programFiles "$($profile.InstallRoot)/$Role")).FullName
-    $expected = if ($Role -ceq 'Teacher') {
+    $expected = if ($Role -eq 'Teacher') {
         [ordered]@{ TeacherExe = 'classmesh-teacher-ui.exe' }
     } else {
         [ordered]@{ ServiceExe = 'classmesh-service.exe'; WorkerExe = 'classmesh-worker.exe'

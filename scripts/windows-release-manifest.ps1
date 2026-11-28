@@ -14,7 +14,8 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$operation = $Mode
+$operation = $Mode.ToLowerInvariant()
+$Channel = $Channel.ToLowerInvariant()
 . (Join-Path $PSScriptRoot 'phase13-release-manifest.ps1') -Mode Help -TrustedSignerSha256 $TrustedSignerSha256 6>$null | Out-Null
 . (Join-Path $PSScriptRoot 'release-cms-signing.ps1')
 . (Join-Path $PSScriptRoot 'windows-mvp-common.ps1')
@@ -25,9 +26,10 @@ $signatureName = 'installer-release.p7s'
 function Assert-InstallerReleaseIdentity {
     param($Record)
     if (($Record.schema_version -isnot [int] -and $Record.schema_version -isnot [long]) -or $Record.schema_version -ne 1 -or
-        $Record.target -cne 'windows-x64' -or $Record.channel -cne $Channel -or
+        $Record.target -isnot [string] -or $Record.target -cne 'windows-x64' -or $Record.channel -isnot [string] -or $Record.channel -cne $Channel -or
         ($Record.release_sequence -isnot [long] -and $Record.release_sequence -isnot [int]) -or
-        $Record.release_sequence -lt 1 -or $Record.source_revision -cnotmatch '^[0-9a-f]{40}$') {
+        $Record.release_sequence -lt 1 -or $Record.version -isnot [string] -or
+        $Record.source_revision -isnot [string] -or $Record.source_revision -cnotmatch '^[0-9a-f]{40}$') {
         throw 'Invalid installer release schema, target, channel, sequence or source revision'
     }
     Assert-InstallerVersion $Record.version
@@ -57,11 +59,11 @@ function Read-InstallerSignedManifest {
     if ($parsed.release_sequence -lt $MinimumSequence) { throw 'Installer release rollback rejected' }
     if (@($parsed.files).Count -ne $InstallerReleaseFiles.Count) { throw 'Installer release file count mismatch' }
     foreach ($name in $InstallerReleaseFiles) {
-        $records = @($parsed.files | Where-Object { $_.path -ceq $name })
+        $records = @($parsed.files | Where-Object { $_.path -is [string] -and $_.path -ceq $name })
         if ($records.Count -ne 1 -or
             ($records[0].bytes -isnot [int] -and $records[0].bytes -isnot [long]) -or
             $records[0].bytes -le 0 -or $records[0].bytes -gt $MaxPayloadBytes -or
-            $records[0].sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            $records[0].sha256 -isnot [string] -or $records[0].sha256 -cnotmatch '^[0-9a-f]{64}$') {
             throw "Invalid installer release file record: $name"
         }
     }
@@ -94,10 +96,10 @@ function Get-ReleaseDownload {
     Write-CreateOnly $Path $bytes
 }
 
-if ($InstalledRole -and ($operation -cne 'Verify' -or -not $IsWindows -or -not [Environment]::Is64BitProcess)) {
+if ($InstalledRole -and ($operation -cne 'verify' -or -not $IsWindows -or -not [Environment]::Is64BitProcess)) {
     throw 'Installed identity verification requires Verify mode and 64-bit Windows PowerShell 7'
 }
-if ($operation -ceq 'Sign') {
+if ($operation -ceq 'sign') {
     $root = (Get-MvpBundleDirectory $Directory).FullName
     if ((Test-Path -LiteralPath (Join-Path $root $manifestName)) -or
         (Test-Path -LiteralPath (Join-Path $root $signatureName))) { throw 'Installer manifest or signature already exists' }
@@ -136,7 +138,7 @@ if ($operation -ceq 'Sign') {
 if ($MinimumSequence -lt 1 -or $TrustedSignerSha256 -notmatch '^[0-9a-f]{64}$') {
     throw 'A protected minimum sequence and independently trusted signer pin are required'
 }
-if ($operation -ceq 'Verify') {
+if ($operation -ceq 'verify') {
     $root = (Get-MvpBundleDirectory $Directory).FullName
     $release = Read-InstallerSignedManifest $root
     Test-InstallerReleaseFiles $root $release

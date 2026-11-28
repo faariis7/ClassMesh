@@ -16,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-mvp-common.ps1')
 . (Join-Path $PSScriptRoot 'phase13-service-worker-bundle.ps1') -Mode Help -BundleDir $BundleDir 6>$null | Out-Null
 . (Join-Path $PSScriptRoot 'windows-release-profile.ps1')
+$Channel = $Channel.ToLowerInvariant()
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $context = Get-MvpCiContext $repo
@@ -96,6 +97,25 @@ try {
         payloads = $payloadEvidence; product_codes = $productCodes
     }
     Write-MvpNewJson $build (Join-Path $out 'release-installers.json')
+    $notes = @"
+# ClassMesh Windows x64 $Version
+
+- Channel: $Channel
+- Release sequence: $ReleaseSequence
+- Source commit: $($context.source_revision)
+- Windows CI run: $($context.ci_run_id), attempt $($context.ci_run_attempt)
+- Minimum x64 Visual C++ runtime: $minimum
+
+Teacher installs the native console and all-users shortcuts. Student stages the
+matching Worker, protected Service and provisioner. Protected activation uses
+the separately approved ClassMesh procedure. See the Windows M5 administrator
+guide at this source commit for prerequisites, repair and rollback.
+
+The build stage emits unsigned MSI files. Check the release manifest, approval
+and signing status for any subsequent distribution of these bytes.
+"@
+    [IO.File]::WriteAllText((Join-Path $out 'RELEASE_NOTES.md'), $notes, [Text.UTF8Encoding]::new($false))
+
     $checksums = foreach ($name in $InstallerReleaseFiles) {
         $evidence = Get-MvpFileEvidence (Join-Path $out $name) $name
         "$($evidence.sha256)  $name"
