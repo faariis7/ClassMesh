@@ -11,6 +11,10 @@ class InstallerAuthoring(unittest.TestCase):
     def setUp(self):
         self.package = ET.parse(AUTHORING).getroot().find("w:Package", NS)
 
+    def test_wix_receives_the_constructed_argument_array(self):
+        build = (AUTHORING.parents[2] / "scripts" / "windows-release-installer-build.ps1").read_text()
+        self.assertIn("& $Wix @buildArgs", build)
+
     def test_native_transaction_can_restore_previous_product(self):
         upgrade = self.package.find("w:MajorUpgrade", NS)
         self.assertEqual(self.package.get("Scope"), "perMachine")

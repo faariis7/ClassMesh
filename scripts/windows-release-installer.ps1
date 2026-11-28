@@ -16,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-mvp-common.ps1')
 . (Join-Path $PSScriptRoot 'phase13-service-worker-bundle.ps1') -Mode Help -BundleDir $BundleDir 6>$null | Out-Null
 . (Join-Path $PSScriptRoot 'windows-release-profile.ps1')
+. (Join-Path $PSScriptRoot 'windows-release-installer-build.ps1')
 $Channel = $Channel.ToLowerInvariant()
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
@@ -67,23 +68,7 @@ try {
     $minimum = Get-BuildToolsetVersion
     $out = (New-Item -ItemType Directory -Path $OutputDir).FullName
     $source = Join-Path $repo 'packaging/windows/ClassMesh.wxs'
-    $productCodes = [ordered]@{}
-    foreach ($role in @('Teacher','Student')) {
-        $profile = Get-InstallerRoleProfile $Channel $role
-        $productCode = Get-InstallerProductCode $profile.UpgradeCode $Version
-        $productCodes[$role] = $productCode
-        $buildArgs = @('build', '-arch', 'x64', '-d', "Role=$role",
-            '-d', "Label=$($profile.Label)", '-d', "InstallRoot=$($profile.InstallRoot)",
-            '-d', "Version=$Version", '-d', "UpgradeCode=$($profile.UpgradeCode)",
-            '-d', "ProductCode=$productCode", '-d', "MinimumVcRuntime=$minimum")
-        foreach ($key in $payloads.Keys) { $buildArgs += @('-d', "$key=$($payloads[$key])") }
-        $package = Join-Path $out "ClassMesh$role-x64.msi"
-        & $Wix @args -out $package $source
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $package -PathType Leaf)) {
-            throw "WiX failed to build the $role MSI"
-        }
-        Remove-Item -LiteralPath ([IO.Path]::ChangeExtension($package, '.wixpdb')) -ErrorAction SilentlyContinue
-    }
+    $productCodes = New-WindowsRoleMsis $Wix $source $out $Channel $Version $minimum $payloads
     Copy-Item -LiteralPath (Join-Path $repo 'Cargo.lock') -Destination (Join-Path $out 'Cargo.lock')
     Copy-Item -LiteralPath (Join-Path $repo 'fuzz/Cargo.lock') -Destination (Join-Path $out 'fuzz-Cargo.lock')
     $build = [ordered]@{

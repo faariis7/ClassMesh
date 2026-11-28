@@ -62,6 +62,17 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Preflight native MSI behavior with disposable PE fixtures
+        shell: pwsh
+        env:
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          $toolDir = Join-Path $env:RUNNER_TEMP 'classmesh-wix'
+          dotnet tool install wix --version 5.0.2 --tool-path $toolDir
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned WiX installation failed' }
+          $env:GITHUB_SHA = (git rev-parse HEAD)
+          ./scripts/tests/windows-release-installer-preflight.ps1 -Wix (Join-Path $toolDir 'wix.exe')
+
       # Read-only Python stdlib regression check, before expensive builds.
       - name: Test CI timing report helper
         run: python -B -m unittest discover -s scripts/tests -p test_ci_timing_report.py
@@ -815,8 +826,6 @@ jobs:
           DOTNET_ROLL_FORWARD: Major
         run: |
           $toolDir = Join-Path $env:RUNNER_TEMP 'classmesh-wix'
-          dotnet tool install wix --version 5.0.2 --tool-path $toolDir
-          if ($LASTEXITCODE -ne 0) { throw 'Pinned WiX installation failed' }
           $env:GITHUB_SHA = (git rev-parse HEAD)
           $index = 'windows-mvp-output/classmesh-windows-mvp-x64/mvp-bundle-index.json'
           $inputs = @{
@@ -846,7 +855,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: classmesh-windows-msi-qualification-logs
-          path: windows-msi-qualification-logs/
+          path: |
+            windows-msi-qualification-logs/
+            ${{ runner.temp }}/classmesh-msi-preflight/logs/
           if-no-files-found: ignore
           retention-days: 14
 
