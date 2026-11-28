@@ -1,3 +1,11 @@
+## Windows M5 handoff
+
+- Parent is M4 Draft [#779](https://github.com/faariis7/ClassMesh/pull/779) at `5dc025ef1474b08ff9f630bcb66d98bd8ecbd9c9`.
+- CI publishes explicit unsigned Preview installer artifacts and separate native qualification logs. Check the run for the exact PR head before recording hashes or outcomes.
+- The Student MSI stages the same-run protected Service and provisioner plus the indexed Worker. Use the existing protected enrollment and SCM guards for actual activation.
+- Follow the [M5 installer and qualification guide](WINDOWS_M5_INSTALLER.md) on a separate disposable Windows x64 environment. Keep active M2 resources outside the run.
+- See the [commercial deployment foundation](COMMERCIAL_DEPLOYMENT_FOUNDATION.md) for proposed offline entitlement and diagnostics boundaries.
+
 ## Installed M4 handoff
 
 Use the separate M4 candidate stacked on Draft #778. Confirm the exact Windows

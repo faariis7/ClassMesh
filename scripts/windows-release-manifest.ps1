@@ -1,0 +1,181 @@
+# Requires PowerShell 7. This tool stages and verifies releases without installing them.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('Sign','Verify','Discover')][string]$Mode,
+    [Parameter(Mandatory)][string]$Directory,
+    [Parameter(Mandatory)][ValidateSet('preview','stable')][string]$Channel,
+    [long]$MinimumSequence,
+    [string]$TrustedSignerSha256,
+    [string]$PackageSignerSha256,
+    [string]$ExpectedChecksumsSha256,
+    [Security.Cryptography.X509Certificates.X509Certificate2]$SigningCertificate,
+    [uri]$BaseUri,
+    [ValidateSet('Teacher','Student')][string]$InstalledRole
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$operation = $Mode
+. (Join-Path $PSScriptRoot 'phase13-release-manifest.ps1') -Mode Help -TrustedSignerSha256 $TrustedSignerSha256 6>$null | Out-Null
+. (Join-Path $PSScriptRoot 'release-cms-signing.ps1')
+. (Join-Path $PSScriptRoot 'windows-mvp-common.ps1')
+. (Join-Path $PSScriptRoot 'windows-release-profile.ps1')
+$manifestName = 'installer-release.json'
+$signatureName = 'installer-release.p7s'
+
+function Assert-InstallerReleaseIdentity {
+    param($Record)
+    if (($Record.schema_version -isnot [int] -and $Record.schema_version -isnot [long]) -or $Record.schema_version -ne 1 -or
+        $Record.target -cne 'windows-x64' -or $Record.channel -cne $Channel -or
+        ($Record.release_sequence -isnot [long] -and $Record.release_sequence -isnot [int]) -or
+        $Record.release_sequence -lt 1 -or $Record.source_revision -cnotmatch '^[0-9a-f]{40}$') {
+        throw 'Invalid installer release schema, target, channel, sequence or source revision'
+    }
+    Assert-InstallerVersion $Record.version
+}
+
+function Assert-StablePackageSignature {
+    param([string]$Path)
+    if ($Channel -cne 'stable') { return }
+    if (-not $IsWindows -or $PackageSignerSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw 'Stable release requires Windows and an independently trusted Authenticode signer pin'
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or
+        (Get-Sha256Hex -Bytes $signature.SignerCertificate.RawData) -cne $PackageSignerSha256.ToLowerInvariant()) {
+        throw "Stable package Authenticode signer/status rejected: $([IO.Path]::GetFileName($Path))"
+    }
+}
+
+function Read-InstallerSignedManifest {
+    param([string]$Root)
+    $manifest = Read-BoundedExclusiveFile (Join-Path $Root $manifestName) $MaxManifestBytes
+    $signature = Read-BoundedExclusiveFile (Join-Path $Root $signatureName) $MaxSignatureBytes
+    Assert-SignedManifest -Manifest $manifest -Signature $signature -Pin $TrustedSignerSha256
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $parsed = $utf8.GetString($manifest) | ConvertFrom-Json
+    Assert-InstallerReleaseIdentity $parsed
+    if ($parsed.release_sequence -lt $MinimumSequence) { throw 'Installer release rollback rejected' }
+    if (@($parsed.files).Count -ne $InstallerReleaseFiles.Count) { throw 'Installer release file count mismatch' }
+    foreach ($name in $InstallerReleaseFiles) {
+        $records = @($parsed.files | Where-Object { $_.path -ceq $name })
+        if ($records.Count -ne 1 -or
+            ($records[0].bytes -isnot [int] -and $records[0].bytes -isnot [long]) -or
+            $records[0].bytes -le 0 -or $records[0].bytes -gt $MaxPayloadBytes -or
+            $records[0].sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw "Invalid installer release file record: $name"
+        }
+    }
+    $parsed
+}
+
+function Test-InstallerReleaseFiles {
+    param([string]$Root, $Record)
+    foreach ($file in $Record.files) {
+        $path = Join-Path $Root $file.path
+        $actual = Get-MvpFileEvidence $path $file.path
+        if ($actual.bytes -ne $file.bytes -or $actual.sha256 -cne $file.sha256) {
+            throw "Installer release file changed: $($file.path)"
+        }
+        if ($file.path.EndsWith('.msi')) { Assert-StablePackageSignature $path }
+    }
+    $receipt = Read-MvpJson (Join-Path $Root 'release-installers.json')
+    Assert-InstallerReleaseIdentity $receipt
+    foreach ($field in @('source_revision','version','release_sequence')) {
+        if ($receipt.$field -cne $Record.$field) { throw "Installer build receipt mismatch: $field" }
+    }
+}
+
+function Get-ReleaseDownload {
+    param([Net.Http.HttpClient]$Client, [uri]$Uri, [string]$Path, [long]$Limit)
+    $Client.MaxResponseContentBufferSize = $Limit
+    # HttpClient locks its settings after the first request. Each caller uses a fresh client.
+    $bytes = $Client.GetByteArrayAsync($Uri).GetAwaiter().GetResult()
+    if ($bytes.Length -eq 0) { throw 'Empty installer release download' }
+    Write-CreateOnly $Path $bytes
+}
+
+if ($InstalledRole -and ($operation -cne 'Verify' -or -not $IsWindows -or -not [Environment]::Is64BitProcess)) {
+    throw 'Installed identity verification requires Verify mode and 64-bit Windows PowerShell 7'
+}
+if ($operation -ceq 'Sign') {
+    $root = (Get-MvpBundleDirectory $Directory).FullName
+    if ((Test-Path -LiteralPath (Join-Path $root $manifestName)) -or
+        (Test-Path -LiteralPath (Join-Path $root $signatureName))) { throw 'Installer manifest or signature already exists' }
+    Assert-ReleaseSigningCertificate $SigningCertificate
+    $checksums = Read-BoundedExclusiveFile (Join-Path $root 'SHA256SUMS') $MaxManifestBytes
+    if ($ExpectedChecksumsSha256 -notmatch '^[0-9a-f]{64}$' -or
+        (Get-Sha256Hex $checksums) -cne $ExpectedChecksumsSha256.ToLowerInvariant()) {
+        throw 'An independently reviewed SHA256SUMS pin is required'
+    }
+    $lines = [Text.UTF8Encoding]::new($false, $true).GetString($checksums).TrimEnd("`r", "`n") -split '\r?\n'
+    if ($lines.Count -ne $InstallerReleaseFiles.Count) { throw 'Invalid installer checksum list' }
+    $files = foreach ($name in $InstallerReleaseFiles) {
+        $path = Join-Path $root $name
+        $evidence = Get-MvpFileEvidence $path $name
+        if (@($lines -ceq "$($evidence.sha256)  $name").Count -ne 1) {
+            throw "Installer build checksum mismatch: $name"
+        }
+        if ($name.EndsWith('.msi')) { Assert-StablePackageSignature $path }
+        $evidence
+    }
+    $receipt = Read-MvpJson (Join-Path $root 'release-installers.json')
+    Assert-InstallerReleaseIdentity $receipt
+    $document = [ordered]@{
+        schema_version = 1; target = 'windows-x64'; channel = $Channel
+        release_sequence = $receipt.release_sequence; version = $receipt.version
+        source_revision = $receipt.source_revision; files = @($files)
+    } | ConvertTo-Json -Depth 4
+    $manifest = [Text.UTF8Encoding]::new($false).GetBytes($document)
+    $signature = New-DetachedReleaseSignature $manifest $SigningCertificate $MaxSignatureBytes
+    Write-CreateOnly (Join-Path $root $signatureName) $signature
+    Write-CreateOnly (Join-Path $root $manifestName) $manifest
+    Write-Host 'installer_release_signed=true'
+    return
+}
+
+if ($MinimumSequence -lt 1 -or $TrustedSignerSha256 -notmatch '^[0-9a-f]{64}$') {
+    throw 'A protected minimum sequence and independently trusted signer pin are required'
+}
+if ($operation -ceq 'Verify') {
+    $root = (Get-MvpBundleDirectory $Directory).FullName
+    $release = Read-InstallerSignedManifest $root
+    Test-InstallerReleaseFiles $root $release
+    if ($InstalledRole) {
+        Test-InstalledRolePayload (Read-MvpJson (Join-Path $root 'release-installers.json')) $InstalledRole
+    }
+} else {
+    if ($null -eq $BaseUri -or -not $BaseUri.IsAbsoluteUri -or $BaseUri.Scheme -cne 'https' -or
+        -not $BaseUri.Host -or $BaseUri.UserInfo -or $BaseUri.Query -or $BaseUri.Fragment -or
+        -not $BaseUri.AbsolutePath.EndsWith('/')) {
+        throw 'Provide the administrator-configured HTTPS base directory URL without credentials, queries or fragments'
+    }
+    $destination = [IO.Path]::GetFullPath($Directory)
+    if (Test-Path -LiteralPath $destination) { throw 'Discovery output directory already exists' }
+    $parent = (Get-MvpBundleDirectory ([IO.Path]::GetDirectoryName($destination))).FullName
+    $scratch = (New-Item -ItemType Directory -Path (Join-Path $parent ('.classmesh-download-' + [guid]::NewGuid()))).FullName
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    try {
+        foreach ($item in @(@{name=$manifestName; limit=$MaxManifestBytes}, @{name=$signatureName; limit=$MaxSignatureBytes})) {
+            $client = [Net.Http.HttpClient]::new($handler, $false)
+            $client.Timeout = [TimeSpan]::FromSeconds(30)
+            try { Get-ReleaseDownload $client ([uri]::new($BaseUri, "$Channel/$($item.name)")) (Join-Path $scratch $item.name) $item.limit }
+            finally { $client.Dispose() }
+        }
+        $release = Read-InstallerSignedManifest $scratch
+        foreach ($file in $release.files) {
+            $client = [Net.Http.HttpClient]::new($handler, $false)
+            $client.Timeout = [TimeSpan]::FromSeconds(30)
+            try {
+                $uri = [uri]::new($BaseUri, "$Channel/releases/$($release.release_sequence)/$($file.path)")
+                Get-ReleaseDownload $client $uri (Join-Path $scratch $file.path) $file.bytes
+            } finally { $client.Dispose() }
+        }
+        Test-InstallerReleaseFiles $scratch $release
+        [IO.Directory]::Move($scratch, $destination)
+    } finally {
+        $handler.Dispose()
+        if ([IO.Directory]::Exists($scratch)) { [IO.Directory]::Delete($scratch, $true) }
+    }
+}
+Write-Host "installer_release_verified=true channel=$Channel sequence=$($release.release_sequence) source=$($release.source_revision)"

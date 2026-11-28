@@ -1,0 +1,42 @@
+"""Check offline installer authoring boundaries before building native MSIs."""
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+NS = {"w": "http://wixtoolset.org/schemas/v4/wxs"}
+AUTHORING = Path(__file__).resolve().parents[2] / "packaging" / "windows" / "ClassMesh.wxs"
+
+
+class InstallerAuthoring(unittest.TestCase):
+    def setUp(self):
+        self.package = ET.parse(AUTHORING).getroot().find("w:Package", NS)
+
+    def test_native_transaction_can_restore_previous_product(self):
+        upgrade = self.package.find("w:MajorUpgrade", NS)
+        self.assertEqual(self.package.get("Scope"), "perMachine")
+        self.assertEqual(upgrade.get("Schedule"), "afterInstallInitialize")
+        self.assertEqual(upgrade.get("AllowSameVersionUpgrades"), "no")
+        self.assertIsNone(upgrade.get("AllowDowngrades"))
+        self.assertIsNotNone(upgrade.get("DowngradeErrorMessage"))
+
+    def test_installer_has_no_runtime_activation_or_recursive_cleanup(self):
+        for instruction in ("ServiceInstall", "ServiceControl", "CustomAction",
+                            "RemoveRegistryKey", "RemoveFile", "Permission", "PermissionEx"):
+            self.assertFalse(self.package.findall(f".//w:{instruction}", NS), instruction)
+        student_guard = self.package.find(".//w:RegistrySearch[@Id='FindClassMeshService']", NS)
+        self.assertEqual(student_guard.get("Key"),
+                         r"SYSTEM\CurrentControlSet\Services\ClassMeshService")
+        self.assertEqual(student_guard.get("Name"), "ImagePath")
+
+    def test_files_and_shortcuts_are_explicitly_owned(self):
+        files = {file.get("Name") for file in self.package.findall(".//w:File", NS)}
+        self.assertEqual(files, {"classmesh-teacher-ui.exe", "classmesh-service.exe",
+                                 "classmesh-worker.exe", "classmesh-trusted-provision.exe"})
+        shortcuts = self.package.findall(".//w:Shortcut", NS)
+        self.assertEqual({shortcut.get("Directory") for shortcut in shortcuts},
+                         {"DesktopFolder", "ProgramMenuFolder"})
+        self.assertTrue(all(shortcut.get("Advertise") == "yes" for shortcut in shortcuts))
+
+
+if __name__ == "__main__":
+    unittest.main()
