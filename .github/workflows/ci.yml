@@ -819,6 +819,8 @@ jobs:
           python scripts/tests/windows-release-installer.py
           if ($LASTEXITCODE -ne 0) { throw 'MSI authoring regression failed' }
           ./scripts/tests/windows-release-manifest.ps1
+          python -B -m unittest discover -s scripts/tests -p test_windows_release_kit.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release kit regression failed' }
 
       - name: Build exact-head Windows x64 Preview installers
         shell: pwsh
@@ -848,7 +850,7 @@ jobs:
 
       - name: Qualify native Windows Installer lifecycle in the disposable runner
         shell: pwsh
-        run: ./scripts/tests/windows-release-installer-native.ps1 -PackageDir windows-msi-output -UpgradeDir windows-msi-upgrade-fixture -LogDir windows-msi-qualification-logs
+        run: ./scripts/tests/windows-release-installer-native.ps1 -PackageDir windows-msi-output -UpgradeDir windows-msi-upgrade-fixture -LogDir windows-msi-qualification-logs -CheckTeacherStartup
 
       - name: Upload MSI qualification logs
         if: always()
@@ -866,6 +868,20 @@ jobs:
         with:
           name: classmesh-windows-preview-msi-x64-unsigned
           path: windows-msi-output/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Consolidate and verify exact Windows release kit
+        shell: pwsh
+        run: |
+          $env:GITHUB_SHA = (git rev-parse HEAD)
+          ./scripts/windows-release-kit.ps1 -InstallerDir windows-msi-output -MvpDir windows-mvp-output -QualificationDir phase6f-bundle -OutputDir windows-final-release-kit
+
+      - name: Upload consolidated unsigned Windows Preview release kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: classmesh-windows-preview-release-kit
+          path: windows-final-release-kit/
           if-no-files-found: error
           retention-days: 30
 

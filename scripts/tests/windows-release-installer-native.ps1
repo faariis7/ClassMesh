@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$PackageDir,
     [Parameter(Mandatory)][string]$UpgradeDir,
-    [Parameter(Mandatory)][string]$LogDir
+    [Parameter(Mandatory)][string]$LogDir,
+    [switch]$CheckTeacherStartup
 )
 
 Set-StrictMode -Version Latest
@@ -62,6 +63,62 @@ function Assert-InstalledProduct {
     Test-InstalledRolePayload $Receipt $Role
 }
 
+function Test-InstalledTeacherStartup {
+    param([string]$Executable)
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    } finally { $identity.Dispose() }
+
+    $session = (Get-Process -Id $PID).SessionId
+    $nativeErrors = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        foreach ($mode in 'default','check-live') {
+            $flags = @()
+            if ($mode -ceq 'check-live') { $flags = @('--check-live') }
+            $output = & $Executable @flags 2>&1
+            if ($LASTEXITCODE -ne 3 -or ($output -join ' ') -notmatch 'installed Teacher policy unavailable') {
+                throw "Installed Teacher $mode gave an unexpected result: $LASTEXITCODE $output"
+            }
+            Write-Host "installed_teacher_mode=$mode exit=3 session=$session administrator_token=$admin"
+        }
+    } finally { $PSNativeCommandUseErrorActionPreference = $nativeErrors }
+
+    if ($session -eq 0 -or -not [Environment]::UserInteractive) {
+        Write-Host "installed_teacher_offline_gui=not_measured session=$session reason=no_interactive_desktop"
+        return
+    }
+    foreach ($cycle in 1..2) {
+        $process = Start-Process -FilePath $Executable -ArgumentList '--offline' -PassThru
+        try {
+            $null = $process.WaitForInputIdle(10000)
+            $deadline = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $process.Refresh()
+                if ($process.HasExited) { throw "Installed Teacher offline exited during startup: $($process.ExitCode)" }
+                if ($process.MainWindowHandle -ne [IntPtr]::Zero) { break }
+                Start-Sleep -Milliseconds 100
+            } while ($deadline.ElapsedMilliseconds -lt 5000)
+            if ($process.SessionId -ne $session -or $process.MainWindowHandle -eq [IntPtr]::Zero -or
+                $process.MainWindowTitle -cne 'ClassMesh Teacher' -or -not $process.Responding) {
+                throw 'Installed Teacher offline window did not respond in the runner session'
+            }
+            if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(10000) -or $process.ExitCode -ne 0) {
+                throw 'Installed Teacher offline window did not shut down cleanly'
+            }
+            Write-Host "installed_teacher_offline_gui=responsive_and_closed cycle=$cycle session=$session administrator_token=$admin"
+        } finally {
+            if (-not $process.HasExited) {
+                $process.Kill()
+                if (-not $process.WaitForExit(5000)) { throw 'Owned Teacher process did not exit' }
+            }
+            $process.Dispose()
+        }
+    }
+}
+
 function New-RollbackFixture {
     param([string]$Source, [string]$Destination)
     Copy-Item -LiteralPath $Source -Destination $Destination
@@ -87,62 +144,74 @@ function New-RollbackFixture {
     } finally { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($msi) }
 }
 
-$teacher = (Get-Item -LiteralPath (Join-Path $PackageDir 'ClassMeshTeacher-x64.msi')).FullName
-$student = (Get-Item -LiteralPath (Join-Path $PackageDir 'ClassMeshStudent-x64.msi')).FullName
-$upgrade = (Get-Item -LiteralPath (Join-Path $UpgradeDir 'ClassMeshTeacher-x64.msi')).FullName
-$broken = Join-Path ([IO.Path]::GetTempPath()) ("ClassMesh-failed-upgrade-$([guid]::NewGuid()).msi")
-$teacherProduct = '{' + $first.product_codes.Teacher + '}'
-$studentProduct = '{' + $first.product_codes.Student + '}'
-$nextProduct = '{' + $second.product_codes.Teacher + '}'
+$products = @()
+$brokenPackages = @()
 $sharedCanary = Join-Path $root 'outside-role-ownership.txt'
 try {
-    # An unowned role path must never be adopted or removed.
-    $orphan = Join-Path $root 'Teacher'
-    $null = New-Item -ItemType Directory -Path $orphan -Force
-    $canary = Join-Path $orphan 'unowned.txt'
-    [IO.File]::WriteAllText($canary, 'fixture')
-    Invoke-InstallerFixture /i $teacher unowned-role 1603
-    if ([IO.File]::ReadAllText($canary) -cne 'fixture') { throw 'Unowned path was changed' }
-    Remove-Item -LiteralPath $canary
-    Remove-Item -LiteralPath $orphan
+    $null = New-Item -ItemType Directory -Path $root
     [IO.File]::WriteAllText($sharedCanary, 'shared parent fixture')
+    foreach ($role in 'Teacher','Student') {
+        $label = $role.ToLowerInvariant()
+        $packageName = "ClassMesh$role-x64.msi"
+        $package = (Get-Item -LiteralPath (Join-Path $PackageDir $packageName)).FullName
+        $upgrade = (Get-Item -LiteralPath (Join-Path $UpgradeDir $packageName)).FullName
+        $broken = Join-Path ([IO.Path]::GetTempPath()) ("ClassMesh-failed-upgrade-$([guid]::NewGuid()).msi")
+        $brokenPackages += $broken
+        $oldProduct = '{' + $first.product_codes.$role + '}'
+        $nextProduct = '{' + $second.product_codes.$role + '}'
+        $products += @($oldProduct, $nextProduct)
+        $roleDir = Join-Path $root $role
 
-    Invoke-InstallerFixture /i $teacher teacher-fresh
-    Assert-InstalledProduct $first Teacher
-    foreach ($shortcut in $shortcuts) {
-        if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw "Missing shortcut: $shortcut" }
+        $null = New-Item -ItemType Directory -Path $roleDir
+        $canary = Join-Path $roleDir 'unowned.txt'
+        [IO.File]::WriteAllText($canary, 'fixture')
+        try {
+            Invoke-InstallerFixture /i $package "$label-unowned-role" 1603
+            if ([IO.File]::ReadAllText($canary) -cne 'fixture') { throw 'Unowned path was changed' }
+        } finally {
+            Remove-Item -LiteralPath $canary
+            [IO.Directory]::Delete($roleDir, $false)
+        }
+
+        Invoke-InstallerFixture /i $package "$label-fresh"
+        Assert-InstalledProduct $first $role
+        if ($role -ceq 'Teacher') {
+            if ($CheckTeacherStartup) {
+                Test-InstalledTeacherStartup (Join-Path $roleDir 'classmesh-teacher-ui.exe')
+            }
+            foreach ($shortcut in $shortcuts) {
+                if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw "Missing shortcut: $shortcut" }
+            }
+        }
+        # Remove every owned binary so repair proves each payload is restored.
+        foreach ($file in Get-ChildItem -LiteralPath $roleDir -Filter '*.exe' -File) {
+            Remove-Item -LiteralPath $file.FullName
+        }
+        Invoke-InstallerFixture /famus $oldProduct "$label-repair"
+        Assert-InstalledProduct $first $role
+
+        New-RollbackFixture $upgrade $broken
+        Invoke-InstallerFixture /i $broken "$label-failed-upgrade" 1603
+        $failedLog = Get-Content -LiteralPath (Join-Path $LogDir "$label-failed-upgrade.log") -Raw
+        if ($failedLog -notmatch 'RemoveExistingProducts' -or $failedLog -notmatch 'ClassMesh rollback fixture') {
+            throw "$role upgrade did not reach the intentional rollback trigger"
+        }
+        Assert-InstalledProduct $first $role
+        if (Test-Path -LiteralPath (Join-Path $arpRoot $nextProduct)) { throw 'Failed version survived rollback' }
+
+        Invoke-InstallerFixture /i $upgrade "$label-upgrade"
+        Assert-InstalledProduct $second $role
+        if (Test-Path -LiteralPath (Join-Path $arpRoot $oldProduct)) { throw 'Earlier version survived upgrade' }
+        Invoke-InstallerFixture /i $package "$label-downgrade" 1603
+        Assert-InstalledProduct $second $role
+
+        if (Get-Service ClassMeshService -ErrorAction SilentlyContinue) { throw 'MSI unexpectedly registered an SCM service' }
     }
+    Invoke-InstallerFixture /x ('{' + $second.product_codes.Student + '}') student-uninstall
+    Invoke-InstallerFixture /x ('{' + $second.product_codes.Teacher + '}') teacher-uninstall
 
-    Remove-Item -LiteralPath (Join-Path $root 'Teacher/classmesh-teacher-ui.exe')
-    Invoke-InstallerFixture /famus $teacherProduct teacher-repair
-    Assert-InstalledProduct $first Teacher
-
-    New-RollbackFixture $upgrade $broken
-    Invoke-InstallerFixture /i $broken teacher-failed-upgrade 1603
-    $failedLog = Get-Content -LiteralPath (Join-Path $LogDir 'teacher-failed-upgrade.log') -Raw
-    if ($failedLog -notmatch 'RemoveExistingProducts' -or $failedLog -notmatch 'ClassMesh rollback fixture') {
-        throw 'Upgrade fixture did not reach the intentional rollback trigger'
-    }
-    Assert-InstalledProduct $first Teacher
-    if (Test-Path -LiteralPath (Join-Path $arpRoot $nextProduct)) { throw 'Failed version survived rollback' }
-    Invoke-InstallerFixture /i $upgrade teacher-upgrade
-    Assert-InstalledProduct $second Teacher
-    if (Test-Path -LiteralPath (Join-Path $arpRoot $teacherProduct)) { throw 'Earlier version survived upgrade' }
-    Invoke-InstallerFixture /i $teacher teacher-downgrade 1603
-    Assert-InstalledProduct $second Teacher
-
-    Invoke-InstallerFixture /i $student student-fresh
-    Assert-InstalledProduct $first Student
-    if (Get-Service ClassMeshService -ErrorAction SilentlyContinue) { throw 'MSI unexpectedly registered an SCM service' }
-    Invoke-InstallerFixture /x $studentProduct student-uninstall
-    Invoke-InstallerFixture /x $nextProduct teacher-uninstall
-
-    $removed = @(
-        Join-Path $root 'Teacher'
-        Join-Path $root 'Student'
-        Join-Path $arpRoot $studentProduct
-        Join-Path $arpRoot $nextProduct
-    )
+    $removed = @(Join-Path $root 'Teacher'; Join-Path $root 'Student')
+    $removed += @($products | ForEach-Object { Join-Path $arpRoot $_ })
     foreach ($path in $removed + $shortcuts) {
         if (Test-Path -LiteralPath $path) { throw "Installer-owned path survived uninstall: $path" }
     }
@@ -155,10 +224,12 @@ try {
     [IO.Directory]::Delete($root, $false)
     Write-Host 'native_windows_installer_lifecycle_passed=true'
 } finally {
-    foreach ($product in @($teacherProduct,$nextProduct,$studentProduct)) {
+    foreach ($product in $products) {
         if (Test-Path -LiteralPath (Join-Path $arpRoot $product)) {
             Invoke-InstallerFixture /x $product "cleanup-$product"
         }
     }
-    if (Test-Path -LiteralPath $broken) { Remove-Item -LiteralPath $broken }
+    foreach ($broken in $brokenPackages) {
+        if (Test-Path -LiteralPath $broken) { Remove-Item -LiteralPath $broken }
+    }
 }

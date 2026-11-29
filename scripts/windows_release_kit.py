@@ -1,0 +1,194 @@
+"""Create or validate a Preview handoff receipt from the existing Windows artifacts."""
+import argparse
+import hashlib
+import json
+import re
+import zipfile
+from pathlib import Path, PurePosixPath
+
+RECEIPT = "kit-receipt.json"
+ZIP = "classmesh-windows-mvp-x64.zip"
+MSI_FILES = {
+    "ClassMeshTeacher-x64.msi", "ClassMeshStudent-x64.msi", "Cargo.lock",
+    "fuzz-Cargo.lock", "release-installers.json", "RELEASE_NOTES.md",
+}
+HASH = re.compile(r"[0-9a-f]{64}")
+MAX_JSON = 4 * 1024 * 1024
+
+
+def sha_stream(stream):
+    digest = hashlib.sha256()
+    while block := stream.read(1024 * 1024):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def sha_file(path):
+    with path.open("rb") as stream:
+        return sha_stream(stream)
+
+
+def load_json(path):
+    with path.open("rb") as stream:
+        data = stream.read(MAX_JSON + 1)
+    if len(data) > MAX_JSON:
+        raise ValueError(f"Oversized JSON record: {path.name}")
+    return json.loads(data.decode("utf-8-sig"))
+
+
+def inventory(root, exclude=()):
+    files = {}
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise ValueError(f"Symbolic link in release kit: {name}")
+        if path.is_dir() or name in exclude:
+            continue
+        if not path.is_file():
+            raise ValueError(f"Unexpected release kit entry: {name}")
+        files[name] = sha_file(path)
+    return files
+
+
+def require_context(record, expected, label):
+    for field, value in expected.items():
+        if str(record.get(field)) != value:
+            raise ValueError(f"{label} {field} mismatch")
+
+
+def require_sums(root, names, sums_name="SHA256SUMS"):
+    lines = (root / sums_name).read_text(encoding="utf-8-sig").splitlines()
+    sums = {}
+    for line in lines:
+        digest, delimiter, name = line.partition("  ")
+        if not delimiter or not HASH.fullmatch(digest) or name not in names or name in sums:
+            raise ValueError(f"Invalid checksum entry in {sums_name}")
+        sums[name] = digest
+    if set(sums) != names or any(sha_file(root / name) != digest for name, digest in sums.items()):
+        raise ValueError(f"File inventory mismatch in {sums_name}")
+
+
+def require_payload_bindings(roles, mvp, lab):
+    expected = {
+        "TeacherExe": ("classmesh-teacher-ui.exe", mvp, ""),
+        "WorkerExe": ("classmesh-worker.exe", mvp, ""),
+        "ServiceExe": ("classmesh-service.exe", lab, "protected-lab/"),
+        "ProvisionerExe": ("classmesh-trusted-provision.exe", lab, "protected-lab/"),
+    }
+    for role, (name, inventory, subdir) in expected.items():
+        entry = roles[role]
+        if entry["path"] != name or entry["sha256"] != inventory[subdir + name]:
+            raise ValueError(f"MSI payload differs from same-run {subdir}{name}")
+
+
+def require_mvp_zip(path, index_pin, context):
+    with zipfile.ZipFile(path) as archive:
+        index = archive.getinfo("mvp-bundle-index.json")
+        if index.file_size > MAX_JSON:
+            raise ValueError("MVP index is oversized")
+        data = archive.read(index)
+        if hashlib.sha256(data).hexdigest() != index_pin:
+            raise ValueError("MVP index digest differs from MSI provenance")
+        record = json.loads(data.decode("utf-8-sig"))
+        require_context(record, context, "MVP index")
+        if record["target"] != "windows-x64" or record["production_qualified"] is not False:
+            raise ValueError("Unexpected MVP release profile")
+        files = record["files"]
+        indexed = {entry["path"] for entry in files}
+        if (len(indexed) != len(files) or len(archive.namelist()) != len(indexed) + 1
+                or set(archive.namelist()) != indexed | {index.filename}):
+            raise ValueError("MVP ZIP has missing, duplicate or unindexed entries")
+        hashes = {}
+        for entry in files:
+            name = entry["path"]
+            member = archive.getinfo(name)
+            if (PurePosixPath(name).name != name or "\\" in name or member.is_dir()
+                    or member.file_size != entry["bytes"] or member.file_size > 128 * 1024 * 1024):
+                raise ValueError(f"Invalid MVP ZIP member: {name}")
+            with archive.open(member) as stream:
+                digest = sha_stream(stream)
+            if digest != entry["sha256"]:
+                raise ValueError(f"MVP ZIP payload hash mismatch: {name}")
+            hashes[name] = digest
+        return hashes
+
+
+def check_parts(root, context):
+    installers = root / "installers"
+    mvp = root / "mvp"
+    qualification = root / "qualification"
+    msi = load_json(installers / "release-installers.json")
+    require_context(msi, context, "MSI receipt")
+    if (msi["channel"] != "preview" or msi["target"] != "windows-x64"
+            or msi["student_service_profile"] != "experimental-trusted-policy"):
+        raise ValueError("Unexpected MSI profile")
+    require_sums(installers, MSI_FILES)
+    require_sums(mvp, {ZIP}, ZIP + ".sha256")
+    provenance = load_json(mvp / "release-candidate.json")
+    require_context(provenance, {"source_revision": context["source_revision"]}, "MVP build receipt")
+    for name, key in (("Cargo.lock", "cargo_lock_sha256"), ("fuzz-Cargo.lock", "fuzz_lock_sha256")):
+        if sha_file(installers / name) != provenance[key]:
+            raise ValueError(f"MSI and ZIP build lockfiles disagree: {name}")
+
+    lab = load_json(qualification / "source-and-checksums.json")
+    require_context(lab, {"source_revision": context["source_revision"], "github_run_id": context["ci_run_id"],
+                          "github_run_attempt": context["ci_run_attempt"]}, "qualification receipt")
+    if lab["lab_only"] is not True or lab["protected_service_features"] != ["experimental-trusted-policy"]:
+        raise ValueError("Unexpected qualification profile")
+    files = inventory(qualification, {"source-and-checksums.json"})
+    if files != lab["files_sha256"]:
+        raise ValueError("Protected qualification files differ from their receipt")
+    required_tools = {"classmesh-lab-ca.exe", "classmesh-enrollment-request.exe",
+                      "classmesh-enrollment-install.exe", "classmesh-enrollment-authority.exe",
+                      "classmesh-teacher-roster-lab.exe", "classmesh-teacher-policy.exe",
+                      "classmesh-student-authorization-init.exe", "classmesh-student-authorize-teacher.exe"}
+    if not required_tools <= files.keys():
+        raise ValueError("Release kit is missing an enrollment or policy tool")
+    hashes = require_mvp_zip(mvp / ZIP, msi["mvp_index_sha256"], context)
+    require_payload_bindings(msi["payloads"], hashes, files)
+    for project in ("classmesh-teacher", "classmesh-service", "classmesh-worker", "classmesh-lab",
+                    "classmesh-win32", "classmesh-fuzz"):
+        doc = load_json(root / "sbom" / (project + ".cdx.json"))
+        if doc.get("bomFormat") != "CycloneDX" or doc.get("specVersion") != "1.6":
+            raise ValueError(f"Unexpected SBOM profile for {project}")
+    return {"channel": msi["channel"], "version": msi["version"], "release_sequence": msi["release_sequence"]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("stage", "verify"))
+    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--source-revision", required=True)
+    parser.add_argument("--ci-run-id", required=True)
+    parser.add_argument("--ci-run-attempt", required=True)
+    parser.add_argument("--expected-receipt-sha256")
+    args = parser.parse_args()
+    context = {field: getattr(args, field) for field in ("source_revision", "ci_run_id", "ci_run_attempt")}
+    if (not re.fullmatch(r"[0-9a-f]{40}", args.source_revision)
+            or any(not re.fullmatch(r"[1-9][0-9]{0,19}", context[field]) for field in ("ci_run_id", "ci_run_attempt"))):
+        parser.error("Expected the exact source revision, Actions run and attempt")
+    root = args.directory
+    receipt = root / RECEIPT
+    try:
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError("Release kit must be a real directory")
+        if args.mode == "verify" and args.expected_receipt_sha256 != sha_file(receipt):
+            raise ValueError("Release kit receipt differs from the trusted SHA-256 pin")
+        files = inventory(root, {RECEIPT})
+        release = check_parts(root, context)
+        expected = {"schema_version": 1, "production_qualified": False, "ci_job": "windows",
+                    **context, **release, "files_sha256": files}
+        if args.mode == "stage":
+            with receipt.open("x", encoding="utf-8", newline="\n") as out:
+                json.dump(expected, out, indent=2, sort_keys=True)
+                out.write("\n")
+        elif load_json(receipt) != expected:
+            raise ValueError("Release kit inventory or provenance changed")
+        print(f"release_kit_receipt_sha256={sha_file(receipt)}")
+        print(f"release_kit_verified=true files={len(files)} source={args.source_revision}")
+    except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile) as error:
+        parser.exit(1, f"Release kit rejected: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

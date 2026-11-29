@@ -1,5 +1,9 @@
 # ClassMesh Implementation Roadmap
 
+## Windows integration candidate
+
+The final Windows integration candidate carries M2–M5 through one source lineage. Stable shipment requires exact signed package approval, disposable Windows reboot recovery and the protected and physical qualification matrix. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
 This roadmap favors measured, recoverable primitives before UI breadth. It is deliberately Windows-first and treats Session 0 isolation, GPU lifecycle, transport backpressure and observability as architecture—not cleanup work.
 
 ## Current execution note — 2026-09-20

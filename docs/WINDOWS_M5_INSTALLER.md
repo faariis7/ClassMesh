@@ -52,6 +52,8 @@ For discovery, publish fixed payload filenames under `<base>/<channel>/releases/
 
 ## Disposable qualification procedure
 
+For the integrated release kit, independent receipt verification and the Stable promotion steps, use the [final Windows release qualification guide](WINDOWS_FINAL_RELEASE_QUALIFICATION.md).
+
 Use a clean, separate Windows x64 snapshot or throwaway machine and retain logs, screenshot and hashes elsewhere. Verify snapshots, available disk space, administrator and ordinary account, no colliding paths or SCM services, package SHA-256, and exact source before beginning. Keep the active M2 VM outside this procedure.
 
 | Scenario | Procedure and required evidence |

@@ -1,3 +1,7 @@
+## Final Windows release integration
+
+The candidate carries the full M2 to M5 ancestry and consolidates related Windows artifacts in one exact-run kit. Verify each role installer, sender-retirement ownership, portable and native gates, and the complete kit receipt before handoff. Keep the protected, physical and signed deployment gates in #688. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
 ## Windows M5 installer and release qualification
 
 The isolated M5 candidate is stacked on Draft [#779](https://github.com/faariis7/ClassMesh/pull/779). It builds distinct native x64 Teacher and Student Preview packages from the same-run MVP receipts. The role-specific MSI stages files through Windows Installer and keeps the protected Student activation procedure separate. See the [M5 administrator and qualification guide](WINDOWS_M5_INSTALLER.md).
@@ -5,7 +9,7 @@ The isolated M5 candidate is stacked on Draft [#779](https://github.com/faariis7
 - [x] Author role packages, upgrade transaction and staging ownership checks.
 - [x] Implement signed channel manifest, package hashes, managed sequence floor and HTTPS discovery.
 - [x] Cover presentation status freshness and bounded retirement with focused tests.
-- [ ] Record exact native Windows lifecycle output and MSI hashes.
+- [x] Record baseline native Windows lifecycle and MSI hashes for stacked [#780](https://github.com/faariis7/ClassMesh/pull/780).
 - [ ] Record disposable Windows interruption/reboot, approved lab Authenticode and protected activation evidence in [#688](https://github.com/faariis7/ClassMesh/issues/688).
 - [ ] Obtain independent commercial signing, toolchain and deployment approval before a stable release.
 

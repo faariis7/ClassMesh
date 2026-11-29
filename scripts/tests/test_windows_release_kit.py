@@ -1,0 +1,65 @@
+"""Regression fixtures for the same-job release kit receipt."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import windows_release_kit as kit
+
+
+class KitReceiptTests(unittest.TestCase):
+    def test_inventory_rejects_changed_or_unindexed_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "teacher.msi"
+            binary.write_bytes(b"preview")
+            expected = kit.inventory(root)
+            self.assertEqual(len(expected), 1)
+            binary.write_bytes(b"changed")
+            self.assertNotEqual(kit.inventory(root), expected)
+            binary.write_bytes(b"preview")
+            (root / "extra.exe").write_bytes(b"unexpected")
+            self.assertNotEqual(kit.inventory(root), expected)
+
+    def test_build_context_is_exact(self):
+        expected = {"source_revision": "a" * 40, "ci_run_id": "79", "ci_run_attempt": "2"}
+        kit.require_context(expected, expected, "fixture")
+        for field in expected:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                kit.require_context(dict(expected, **{field: "1"}), expected, "fixture")
+
+    def test_checksum_paths_are_fixed_basename_tokens(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "teacher.msi").write_bytes(b"preview")
+            h = kit.sha_file(root / "teacher.msi")
+            (root / "SHA256SUMS").write_text(f"{h}  teacher.msi\n")
+            kit.require_sums(root, {"teacher.msi"})
+            for name in ("../teacher.msi", "Teacher.msi", "more.msi"):
+                (root / "SHA256SUMS").write_text(f"{h}  {name}\n")
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    kit.require_sums(root, {"teacher.msi"})
+
+    def test_only_the_expected_payload_provenance_matches(self):
+        roles = {
+            "TeacherExe": {"path": "classmesh-teacher-ui.exe", "sha256": "a"},
+            "WorkerExe": {"path": "classmesh-worker.exe", "sha256": "b"},
+            "ServiceExe": {"path": "classmesh-service.exe", "sha256": "c"},
+            "ProvisionerExe": {"path": "classmesh-trusted-provision.exe", "sha256": "d"},
+        }
+        mvp = {"classmesh-teacher-ui.exe": "a", "classmesh-worker.exe": "b",
+               "classmesh-service.exe": "unprotected"}
+        lab = {"protected-lab/classmesh-service.exe": "c",
+               "protected-lab/classmesh-trusted-provision.exe": "d"}
+        kit.require_payload_bindings(roles, mvp, lab)
+        # Copy over the ordinary ZIP Service digest in place of the protected build.
+        substitute = json.loads(json.dumps(roles))
+        substitute["ServiceExe"]["sha256"] = "unprotected"
+        with self.assertRaisesRegex(ValueError, "protected"):
+            kit.require_payload_bindings(substitute, mvp, lab)
+
+
+if __name__ == "__main__":
+    unittest.main()

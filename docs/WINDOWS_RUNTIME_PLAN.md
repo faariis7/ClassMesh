@@ -1,3 +1,7 @@
+## Final candidate runtime and release evidence
+
+Use the same-run kit for installed Teacher and Student file verification. Start protected registration only after independent image and enrollment review and current authorization. Record hosted, VM and physical outcomes with the exact executable hashes. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
 ## Protected Teacher startup on Windows
 
 [ADR-0009](decisions/0009-teacher-roster-trust.md) defines the signed roster,
