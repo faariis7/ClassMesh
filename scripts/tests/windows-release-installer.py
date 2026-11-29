@@ -11,6 +11,13 @@ class InstallerAuthoring(unittest.TestCase):
     def setUp(self):
         self.package = ET.parse(AUTHORING).getroot().find("w:Package", NS)
 
+    def test_teacher_smoke_waits_for_the_actual_window(self):
+        native = (AUTHORING.parents[2] / "scripts" / "tests" / "windows-release-installer-native.ps1").read_text()
+        self.assertNotIn(".WaitForInputIdle(", native)
+        self.assertIn("$process.MainWindowHandle", native)
+        self.assertIn("$process.Responding", native)
+        self.assertIn("-RedirectStandardError", native)
+
     def test_wix_receives_the_constructed_argument_array(self):
         build = (AUTHORING.parents[2] / "scripts" / "windows-release-installer-build.ps1").read_text()
         self.assertIn("& $Wix @buildArgs", build)

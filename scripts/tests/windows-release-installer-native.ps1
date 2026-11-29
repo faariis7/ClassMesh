@@ -91,16 +91,21 @@ function Test-InstalledTeacherStartup {
         return
     }
     foreach ($cycle in 1..2) {
-        $process = Start-Process -FilePath $Executable -ArgumentList '--offline' -PassThru
+        $stdout = Join-Path $LogDir "teacher-offline-$cycle.stdout.log"
+        $stderr = Join-Path $LogDir "teacher-offline-$cycle.stderr.log"
+        $process = Start-Process -FilePath $Executable -ArgumentList '--offline' -PassThru `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         try {
-            $null = $process.WaitForInputIdle(10000)
             $deadline = [Diagnostics.Stopwatch]::StartNew()
             do {
                 $process.Refresh()
-                if ($process.HasExited) { throw "Installed Teacher offline exited during startup: $($process.ExitCode)" }
+                if ($process.HasExited) {
+                    $diagnostic = Get-Content -LiteralPath $stderr -Raw
+                    throw "Installed Teacher offline exited during startup: $($process.ExitCode) $diagnostic"
+                }
                 if ($process.MainWindowHandle -ne [IntPtr]::Zero) { break }
                 Start-Sleep -Milliseconds 100
-            } while ($deadline.ElapsedMilliseconds -lt 5000)
+            } while ($deadline.ElapsedMilliseconds -lt 10000)
             if ($process.SessionId -ne $session -or $process.MainWindowHandle -eq [IntPtr]::Zero -or
                 $process.MainWindowTitle -cne 'ClassMesh Teacher' -or -not $process.Responding) {
                 throw 'Installed Teacher offline window did not respond in the runner session'
