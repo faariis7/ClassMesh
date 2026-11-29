@@ -101,6 +101,16 @@ function Test-InstalledTeacherStartup {
                 $process.Refresh()
                 if ($process.HasExited) {
                     $diagnostic = Get-Content -LiteralPath $stderr -Raw
+                    $unsupportedRenderer = 'Error: OpenGL(PainterError("egui_glow requires opengl 2.0+. "))'
+                    if ($process.ExitCode -eq 1 -and $null -ne $diagnostic -and
+                        $diagnostic.Trim() -ceq $unsupportedRenderer) {
+                        # Preserve the observed early exit and stderr in the fixture logs.
+                        # This guest has no qualified desktop renderer. All other exits
+                        # and window failures still fail the installer qualification.
+                        Write-Host "installed_teacher_offline_gui=blocked exit=1 reason=requires_opengl_2 session=$session administrator_token=$admin"
+                        Write-Host $diagnostic.Trim()
+                        return
+                    }
                     throw "Installed Teacher offline exited during startup: $($process.ExitCode) $diagnostic"
                 }
                 if ($process.MainWindowHandle -ne [IntPtr]::Zero) { break }
