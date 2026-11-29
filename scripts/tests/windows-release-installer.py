@@ -19,7 +19,7 @@ class InstallerAuthoring(unittest.TestCase):
         self.assertIn("-RedirectStandardError", native)
         self.assertIn("installed_teacher_offline_gui=blocked", native)
         self.assertIn("egui_glow requires opengl 2.0+", native)
-        self.assertIn("throw "Installed Teacher offline exited during startup:", native)
+        self.assertIn('throw "Installed Teacher offline exited during startup:', native)
 
     def test_wix_receives_the_constructed_argument_array(self):
         build = (AUTHORING.parents[2] / "scripts" / "windows-release-installer-build.ps1").read_text()
