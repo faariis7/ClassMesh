@@ -56,6 +56,7 @@ use serde::Deserialize;
 use crate::{
     TeacherVideoEngineDirective, TeacherVideoEngineLifecycle,
     connected_command::{TeacherCommandSender, TeacherControlRoute, verify_current_student},
+    connected_runtime::TeacherConnectedPlaybackError,
     presentation_control::{PresentationControl, PresentationReply},
     presentation_retirement::wait_for_sender_retirement,
     presentation_view::{
@@ -293,20 +294,20 @@ impl InstalledPresentation {
     }
 
     /// Disconnect retires the key and local sender before another connection can run.
-    pub(crate) async fn retire(&mut self) -> io::Result<()> {
+    pub(crate) async fn retire(&mut self) -> Result<(), TeacherConnectedPlaybackError> {
         self.active = None;
-        let Some(worker) = &self.worker else {
+        let Some(worker) = self.worker.take() else {
             return Ok(());
         };
         worker.cancel();
-        // Keep ownership across the wait. A timeout is terminal for this bridge,
-        // so a stuck native capture thread cannot overlap a replacement sender.
-        wait_for_sender_retirement(REPLY_DEADLINE, || worker.thread.is_finished()).await?;
-        let worker = self.worker.take().expect("retired worker was present");
-        let _ = worker
-            .thread
-            .join()
-            .map_err(|_| io::Error::other("Presentation sender panicked"))?;
+        let sender = wait_for_sender_retirement(REPLY_DEADLINE, worker.thread)
+            .await
+            .map_err(TeacherConnectedPlaybackError::SenderRetirementTimeout)?;
+        let _ = sender.join().map_err(|_| {
+            TeacherConnectedPlaybackError::Presentation(io::Error::other(
+                "Presentation sender panicked",
+            ))
+        })?;
         Ok(())
     }
 

@@ -59,6 +59,8 @@ pub enum TeacherConnectedPlaybackError {
     NotBootstrapped,
     Command(TeacherCommandSendError),
     Presentation(std::io::Error),
+    /// Keep the cancelled sender owned until the installed Teacher exits.
+    SenderRetirementTimeout(std::thread::JoinHandle<std::io::Result<()>>),
     Reconnect,
     Recovery(String),
 }
@@ -377,10 +379,7 @@ async fn run_teacher_session(
     if let Some((_, presentation)) = &mut presentation {
         // Retire UI authority immediately, even if native capture is still exiting.
         let _ = send_window_event(&events, TeacherUiControlEvent::Disconnected);
-        presentation
-            .retire()
-            .await
-            .map_err(TeacherConnectedPlaybackError::Presentation)?;
+        presentation.retire().await?;
         if let Err(TeacherConnectedPlaybackError::Presentation(error)) = &result
             && (reconnect_on_close || error.kind() == std::io::ErrorKind::TimedOut)
         {

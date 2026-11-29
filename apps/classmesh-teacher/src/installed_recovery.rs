@@ -122,6 +122,16 @@ mod windows {
             let Err(error) = result else {
                 return Ok(());
             };
+            if matches!(error, SessionError::SenderRetirementTimeout(_)) {
+                // Delivery failure must not replace the error that owns the sender.
+                let _ = send_window_event(
+                    &events,
+                    TeacherUiControlEvent::RecoveryFailed(
+                        "Screen capture did not shut down. Close Teacher before reopening it.",
+                    ),
+                );
+                return Err(error);
+            }
             if !can_recover(&error) {
                 send_window_event(
                     &events,
