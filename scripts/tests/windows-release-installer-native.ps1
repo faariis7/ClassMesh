@@ -115,8 +115,16 @@ function Test-InstalledTeacherStartup {
                     }
                     throw "Installed Teacher offline exited during startup: $($process.ExitCode) $diagnostic"
                 }
-                if ($process.SessionId -eq $session -and $process.MainWindowHandle -ne [IntPtr]::Zero -and
-                    $process.MainWindowTitle -ceq 'ClassMesh Teacher' -and $process.Responding) {
+                try {
+                    $responsive = $process.SessionId -eq $session -and
+                        $process.MainWindowHandle -ne [IntPtr]::Zero -and
+                        $process.MainWindowTitle -ceq 'ClassMesh Teacher' -and $process.Responding
+                } catch {
+                    if (-not $process.HasExited) { throw }
+                    # Let the next iteration report the real process exit and stderr.
+                    continue
+                }
+                if ($responsive) {
                     $elapsed = $deadline.ElapsedMilliseconds
                     if ($null -eq $responsiveSince) { $responsiveSince = $elapsed }
                     # winit can create a window before eframe finishes setting up its painter.
