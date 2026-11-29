@@ -17,6 +17,7 @@ class InstallerAuthoring(unittest.TestCase):
         self.assertIn("$process.MainWindowHandle", native)
         self.assertIn("$process.Responding", native)
         self.assertIn("-RedirectStandardError", native)
+        self.assertNotIn("& $Executable @flags", native)
         self.assertIn("installed_teacher_offline_gui=blocked", native)
         self.assertIn("egui_glow requires opengl 2.0+", native)
         self.assertIn('throw "Installed Teacher offline exited during startup:', native)
