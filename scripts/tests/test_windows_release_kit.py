@@ -42,6 +42,38 @@ class KitReceiptTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     kit.require_sums(root, {"teacher.msi"})
 
+    def test_sbom_matches_project_target_and_contains_root_graph(self):
+        def document(project, target):
+            return {
+                "bomFormat": "CycloneDX", "specVersion": "1.6",
+                "metadata": {
+                    "component": {"name": project, "bom-ref": "root"},
+                    "properties": [{"name": "cdx:rustc:sbom:target:triple", "value": target}],
+                },
+                "components": [{"name": "dep", "bom-ref": "dep"}],
+                "dependencies": [{"ref": "root", "dependsOn": ["dep"]}, {"ref": "dep"}],
+            }
+
+        windows = "x86_64-pc-windows-msvc"
+        linux = "x86_64-unknown-linux-gnu"
+        valid = document("classmesh-teacher", windows)
+        kit.require_sbom_profile(valid, "classmesh-teacher")
+        kit.require_sbom_profile(document("classmesh-fuzz", linux), "classmesh-fuzz")
+        missing_root = document("classmesh-teacher", windows)
+        missing_root["dependencies"] = [{"ref": "dep"}]
+        duplicate_target = document("classmesh-teacher", windows)
+        duplicate_target["metadata"]["properties"] += duplicate_target["metadata"]["properties"]
+        no_components = document("classmesh-teacher", windows)
+        no_components["components"] = []
+        for invalid in (
+            document("classmesh-worker", windows),
+            document("classmesh-teacher", linux),
+            {"bomFormat": "CycloneDX", "specVersion": "1.6"},
+            missing_root, duplicate_target, no_components,
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "SBOM"):
+                kit.require_sbom_profile(invalid, "classmesh-teacher")
+
     def test_only_the_expected_payload_provenance_matches(self):
         roles = {
             "TeacherExe": {"path": "classmesh-teacher-ui.exe", "sha256": "a"},

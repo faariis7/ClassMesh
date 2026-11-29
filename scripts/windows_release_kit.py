@@ -113,6 +113,37 @@ def require_mvp_zip(path, index_pin, context):
         return hashes
 
 
+def require_sbom_profile(doc, project):
+    target = ("x86_64-unknown-linux-gnu" if project == "classmesh-fuzz"
+              else "x86_64-pc-windows-msvc")
+    if (not isinstance(doc, dict) or doc.get("bomFormat") != "CycloneDX"
+            or doc.get("specVersion") != "1.6"):
+        raise ValueError(f"Unexpected SBOM format for {project}")
+    metadata = doc.get("metadata")
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Missing SBOM metadata for {project}")
+    component = metadata.get("component")
+    if (not isinstance(component, dict) or component.get("name") != project
+            or not isinstance(component.get("bom-ref"), str) or not component["bom-ref"]):
+        raise ValueError(f"Unexpected SBOM root component for {project}")
+    properties = metadata.get("properties")
+    if not isinstance(properties, list):
+        raise ValueError(f"Missing SBOM target for {project}")
+    targets = [prop.get("value") for prop in properties
+               if isinstance(prop, dict) and prop.get("name") == "cdx:rustc:sbom:target:triple"]
+    if targets != [target]:
+        raise ValueError(f"Unexpected SBOM target for {project}")
+    components = doc.get("components")
+    dependencies = doc.get("dependencies")
+    if (not isinstance(components, list) or not components
+            or not isinstance(dependencies, list)):
+        raise ValueError(f"Missing SBOM dependency graph for {project}")
+    roots = [node for node in dependencies if isinstance(node, dict)
+             and node.get("ref") == component["bom-ref"]]
+    if len(roots) != 1 or not isinstance(roots[0].get("dependsOn"), list) or not roots[0]["dependsOn"]:
+        raise ValueError(f"Missing or invalid SBOM root dependency node for {project}")
+
+
 def check_parts(root, context):
     installers = root / "installers"
     mvp = root / "mvp"
@@ -149,8 +180,7 @@ def check_parts(root, context):
     for project in ("classmesh-teacher", "classmesh-service", "classmesh-worker", "classmesh-lab",
                     "classmesh-win32", "classmesh-fuzz"):
         doc = load_json(root / "sbom" / (project + ".cdx.json"))
-        if doc.get("bomFormat") != "CycloneDX" or doc.get("specVersion") != "1.6":
-            raise ValueError(f"Unexpected SBOM profile for {project}")
+        require_sbom_profile(doc, project)
     return {"channel": msi["channel"], "version": msi["version"], "release_sequence": msi["release_sequence"]}
 
 
