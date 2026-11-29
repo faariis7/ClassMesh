@@ -72,19 +72,29 @@ function Test-InstalledTeacherStartup {
     } finally { $identity.Dispose() }
 
     $session = (Get-Process -Id $PID).SessionId
-    $nativeErrors = $PSNativeCommandUseErrorActionPreference
-    $PSNativeCommandUseErrorActionPreference = $false
-    try {
-        foreach ($mode in 'default','check-live') {
-            $flags = @()
-            if ($mode -ceq 'check-live') { $flags = @('--check-live') }
-            $output = & $Executable @flags 2>&1
-            if ($LASTEXITCODE -ne 3 -or ($output -join ' ') -notmatch 'installed Teacher policy unavailable') {
-                throw "Installed Teacher $mode gave an unexpected result: $LASTEXITCODE $output"
+    foreach ($mode in 'default','check-live') {
+        $stdout = Join-Path $LogDir "teacher-$mode.stdout.log"
+        $stderr = Join-Path $LogDir "teacher-$mode.stderr.log"
+        $options = @{FilePath=$Executable; PassThru=$true; RedirectStandardOutput=$stdout; RedirectStandardError=$stderr}
+        if ($mode -ceq 'check-live') { $options.ArgumentList = '--check-live' }
+        # Read this owned process's exit status without carrying the intentional
+        # failure into the outer Actions shell.
+        $diagnosticProcess = Start-Process @options
+        try {
+            if (-not $diagnosticProcess.WaitForExit(10000)) { throw "Installed Teacher $mode did not exit" }
+            $output = @(Get-Content -LiteralPath $stdout -Raw; Get-Content -LiteralPath $stderr -Raw)
+            if ($diagnosticProcess.ExitCode -ne 3 -or ($output -join ' ') -notmatch 'installed Teacher policy unavailable') {
+                throw "Installed Teacher $mode gave an unexpected result: $($diagnosticProcess.ExitCode) $output"
             }
             Write-Host "installed_teacher_mode=$mode exit=3 session=$session administrator_token=$admin"
+        } finally {
+            if (-not $diagnosticProcess.HasExited) {
+                $diagnosticProcess.Kill()
+                if (-not $diagnosticProcess.WaitForExit(5000)) { throw 'Owned Teacher diagnostic process did not exit' }
+            }
+            $diagnosticProcess.Dispose()
         }
-    } finally { $PSNativeCommandUseErrorActionPreference = $nativeErrors }
+    }
 
     if ($session -eq 0 -or -not [Environment]::UserInteractive) {
         Write-Host "installed_teacher_offline_gui=not_measured session=$session reason=no_interactive_desktop"
