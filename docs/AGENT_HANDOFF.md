@@ -1,5 +1,11 @@
 ## Final Windows integration handoff
 
+Use the advanced qualification procedure for the extended QUIC measurements
+and for recording locked-file, low-space and interrupted-upgrade outcomes on
+a disposable Windows x64 guest. See the separate commercial handoff contract
+before adopting the synthetic stack. [Advanced qualification](WINDOWS_ADVANCED_QUALIFICATION.md)
+[Commercial integration contract](COMMERCIAL_TEACHER_SERVICE_CONTRACT.md)
+
 Start from the single release integration candidate. Use the hosted Windows kit receipt and exact CI/CodeQL/RustSec/fuzz results. Keep M2 approvals scoped to the specific signed images and owner window. The other milestone PRs document review and historical lab evidence. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
 
 Use the qualification logs from Draft #781 for fresh, repair, upgrade and uninstall refusal while the hosted runner owns the stopped, disabled Service fixture. Each case saves verbose MSI output and a before/after JSON record. For Stable qualification, obtain both managed Authenticode pins and the separate CMS pin. Reserve VM1 for independently approved exact images and the current owner window.

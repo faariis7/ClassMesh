@@ -487,6 +487,10 @@ fn control_read_error(error: ReadExactError) -> ControlTransportError {
 }
 
 #[cfg(test)]
+#[path = "quic/classroom.rs"]
+mod classroom;
+
+#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::net::{IpAddr, Ipv4Addr};
@@ -512,9 +516,9 @@ mod tests {
         HandshakeError, ServerHelloConfig, client_hello, server_hello, server_hello_enrolled,
     };
 
-    type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+    pub(super) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
-    fn heartbeat() -> ControlEnvelope {
+    pub(super) fn heartbeat() -> ControlEnvelope {
         ControlEnvelope {
             control_session_id: 77,
             sequence: 1,
@@ -528,7 +532,7 @@ mod tests {
         }
     }
 
-    fn heartbeat_ack() -> ControlEnvelope {
+    pub(super) fn heartbeat_ack() -> ControlEnvelope {
         ControlEnvelope {
             control_session_id: 77,
             sequence: 1,
@@ -820,7 +824,7 @@ mod tests {
         Ok(())
     }
 
-    fn enrolled_loopback_endpoints() -> TestResult<(Endpoint, Endpoint)> {
+    pub(super) fn enrolled_loopback_endpoints() -> TestResult<(Endpoint, Endpoint)> {
         let server_identity = generate_simple_self_signed(vec!["classmesh.local".to_owned()])?;
         let server_certificate = CertificateDer::from(server_identity.cert);
         let server_private_key =
@@ -880,123 +884,6 @@ mod tests {
         server_connection.closed().await;
         client.wait_idle().await;
         server.wait_idle().await;
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn enrolled_loopback_reconnects_at_classroom_scales() -> TestResult {
-        use std::time::Instant;
-        use tokio::task::JoinSet;
-
-        const CYCLES: usize = 4;
-        const MESSAGES: u64 = 8;
-        let (server, client) = enrolled_loopback_endpoints()?;
-        let address = server.local_addr()?;
-        for students in [2, 5, 10, 20, 30] {
-            let started = Instant::now();
-            let mut setup_us = Vec::new();
-            let mut delivery_us = Vec::new();
-            let mut peak_connections = 0;
-            for _ in 0..CYCLES {
-                let cycle = async {
-                    let accept_cycle = async {
-                        let mut peers = JoinSet::new();
-                        for _ in 0..students {
-                            let connection = accept(&server).await?;
-                            peers.spawn(async move {
-                                let mut channel =
-                                    ControlChannel::accept(&connection, DEFAULT_IO_TIMEOUT).await?;
-                                for sequence in 1..=MESSAGES {
-                                    let request = channel.receive().await?;
-                                    assert_eq!(request.sequence, sequence);
-                                    if request.control_session_id == 1 && sequence == 1 {
-                                        tokio::time::sleep(Duration::from_millis(25)).await;
-                                    }
-                                    let mut ack = heartbeat_ack();
-                                    ack.control_session_id = request.control_session_id;
-                                    ack.sequence = request.sequence;
-                                    channel.send(&ack).await?;
-                                }
-                                connection.closed().await;
-                                Ok::<_, ControlTransportError>(())
-                            });
-                        }
-                        while let Some(result) = peers.join_next().await {
-                            result??;
-                        }
-                        Ok::<_, Box<dyn Error + Send + Sync>>(())
-                    };
-                    let connect_cycle = async {
-                        let mut peers = JoinSet::new();
-                        for id in 1..=students {
-                            let endpoint = client.clone();
-                            peers.spawn(async move {
-                                let started = Instant::now();
-                                let connection =
-                                    connect(&endpoint, address, "classmesh.local").await?;
-                                let setup = started.elapsed().as_micros();
-                                let mut channel =
-                                    ControlChannel::open(&connection, DEFAULT_IO_TIMEOUT).await?;
-                                let mut samples = Vec::new();
-                                for sequence in 1..=MESSAGES {
-                                    let mut request = heartbeat();
-                                    request.control_session_id = id;
-                                    request.sequence = sequence;
-                                    if let Some(control_envelope::Payload::Heartbeat(payload)) =
-                                        &mut request.payload
-                                    {
-                                        payload.control_session_id = id;
-                                    }
-                                    let started = Instant::now();
-                                    channel.send(&request).await?;
-                                    let ack = channel.receive().await?;
-                                    assert_eq!(
-                                        ack,
-                                        ControlEnvelope {
-                                            control_session_id: id,
-                                            sequence,
-                                            ..heartbeat_ack()
-                                        }
-                                    );
-                                    samples.push(started.elapsed().as_micros());
-                                }
-                                let open = endpoint.open_connections();
-                                connection.close(0_u32.into(), b"classroom cycle complete");
-                                Ok::<_, ControlTransportError>((setup, samples, open))
-                            });
-                        }
-                        while let Some(result) = peers.join_next().await {
-                            let (setup, samples, open) = result??;
-                            setup_us.push(setup);
-                            delivery_us.extend(samples);
-                            peak_connections = peak_connections.max(open);
-                        }
-                        Ok::<_, Box<dyn Error + Send + Sync>>(())
-                    };
-                    tokio::try_join!(accept_cycle, connect_cycle)?;
-                    tokio::join!(client.wait_idle(), server.wait_idle());
-                    assert_eq!(client.open_connections(), 0);
-                    assert_eq!(server.open_connections(), 0);
-                    Ok::<_, Box<dyn Error + Send + Sync>>(())
-                };
-                tokio::time::timeout(Duration::from_secs(10), cycle).await??;
-            }
-            setup_us.sort_unstable();
-            delivery_us.sort_unstable();
-            let p95 = |samples: &[u128]| samples[(samples.len() * 95).div_ceil(100) - 1];
-            assert_eq!(setup_us.len(), students as usize * CYCLES);
-            assert_eq!(delivery_us.len(), setup_us.len() * MESSAGES as usize);
-            println!(
-                "classroom_loopback students={students} cycles={CYCLES} handshakes={} control_acks={} setup_p95_us={} control_p95_us={} control_max_us={} wall_ms={} peak_open={} open_after=0",
-                setup_us.len(),
-                delivery_us.len(),
-                p95(&setup_us),
-                p95(&delivery_us),
-                delivery_us[delivery_us.len() - 1],
-                started.elapsed().as_millis(),
-                peak_connections,
-            );
-        }
         Ok(())
     }
 

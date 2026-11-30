@@ -1,5 +1,11 @@
 ## Final Windows release candidate
 
+The classroom harness also supports sustained 30-connection clean and impaired
+QUIC transport qualification. The expiry regression covers pending command
+retirement and replay after authorization returns. Commercial integration
+remains gated independently. [Advanced qualification](WINDOWS_ADVANCED_QUALIFICATION.md)
+[Commercial integration contract](COMMERCIAL_TEACHER_SERVICE_CONTRACT.md)
+
 The release kit binds the Preview MSIs, MVP ZIP, protected tools and CycloneDX inventories to one exact Actions run. A timed-out Teacher sender remains owned by the terminal result through window shutdown. Windows installer fixtures exercise repair, failed upgrade, rollback and ownership for both roles. Native protected and physical results are recorded separately. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
 
 The release kit verifier checks project, target and root, then requires unique component and dependency identifiers and resolved dependency edges. Stable MSI verification requires valid embedded Windows Authenticode, a pinned publisher and a pinned timestamp certificate with critical timestamp-only usage. The policy regression uses in-memory certificates. Hosted Windows checks the actual unsigned MSI and publishes the Student refusal and Teacher startup logs. Approved signed installation and protected runtime remain open in #688.
