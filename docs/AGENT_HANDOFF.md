@@ -2,6 +2,8 @@
 
 Start from the single release integration candidate. Use the hosted Windows kit receipt and exact CI/CodeQL/RustSec/fuzz results. Keep M2 approvals scoped to the specific signed images and owner window. The other milestone PRs document review and historical lab evidence. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
 
+Use the qualification logs from Draft #781 for fresh, repair, upgrade and uninstall refusal while the hosted runner owns the stopped, disabled Service fixture. Each case saves verbose MSI output and a before/after JSON record. For Stable qualification, obtain both managed Authenticode pins and the separate CMS pin. Reserve VM1 for independently approved exact images and the current owner window.
+
 ## Windows M5 handoff
 
 - Parent is M4 Draft [#779](https://github.com/faariis7/ClassMesh/pull/779) at `5dc025ef1474b08ff9f630bcb66d98bd8ecbd9c9`.

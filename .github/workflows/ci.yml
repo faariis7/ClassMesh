@@ -67,6 +67,7 @@ jobs:
         env:
           DOTNET_ROLL_FORWARD: Major
         run: |
+          ./scripts/tests/windows-release-authenticode.ps1
           $toolDir = Join-Path $env:RUNNER_TEMP 'classmesh-wix'
           dotnet tool install wix --version 5.0.2 --tool-path $toolDir
           if ($LASTEXITCODE -ne 0) { throw 'Pinned WiX installation failed' }

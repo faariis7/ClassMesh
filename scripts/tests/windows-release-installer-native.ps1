@@ -14,6 +14,7 @@ if (-not $IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONM
 $scripts = Join-Path $PSScriptRoot '..'
 . (Join-Path $scripts 'windows-mvp-common.ps1')
 . (Join-Path $scripts 'windows-release-profile.ps1')
+. (Join-Path $scripts 'windows-release-authenticode.ps1')
 $LogDir = (New-Item -ItemType Directory -Path $LogDir).FullName
 $first = Read-MvpJson (Join-Path $PackageDir 'release-installers.json')
 $second = Read-MvpJson (Join-Path $UpgradeDir 'release-installers.json')
@@ -61,6 +62,88 @@ function Assert-InstalledProduct {
         throw "Unexpected Installed Apps entry for $Role"
     }
     Test-InstalledRolePayload $Receipt $Role
+}
+
+function Get-RegistryFixtureEvidence {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $key = Get-Item -LiteralPath $Path
+    try {
+        $values = [ordered]@{}
+        foreach ($name in $key.GetValueNames() | Sort-Object -CaseSensitive) {
+            $values[$name] = [ordered]@{
+                kind = [string]$key.GetValueKind($name)
+                data = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            }
+        }
+        $values
+    } finally { $key.Dispose() }
+}
+
+function Get-OwnedStoppedService {
+    param([string]$Marker, [string]$Image)
+    $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='ClassMeshService'"
+    if ($null -eq $service -or $service.DisplayName -cne $Marker -or $service.Description -cne $Marker -or
+        $service.PathName -cne $Image -or $service.StartMode -ne 'Disabled' -or
+        $service.State -ne 'Stopped' -or $service.ProcessId -ne 0 -or $service.StartName -ne 'LocalSystem') {
+        throw 'Expected the run-owned stopped/disabled ClassMeshService fixture'
+    }
+    $service
+}
+
+function Test-StudentServiceRefusal {
+    param([array]$Cases, [string[]]$ProductCodes, [string[]]$Packages)
+    $name = 'ClassMeshService'
+    $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$name"
+    if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $serviceKey)) {
+        throw 'Refusing to modify a pre-existing ClassMeshService'
+    }
+    $marker = "ClassMesh hosted installer fixture $([guid]::NewGuid())"
+    $image = '"' + (Join-Path $env:windir 'System32\where.exe') + '" /?'
+    $created = New-Service -Name $name -DisplayName $marker -Description $marker -BinaryPathName $image -StartupType Disabled
+    try {
+        $snapshot = {
+            $service = Get-OwnedStoppedService $marker $image
+            [ordered]@{
+                files = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | Sort-Object FullName |
+                    ForEach-Object { Get-MvpFileEvidence $_.FullName $_.FullName })
+                packages = @($Packages | ForEach-Object { Get-MvpFileEvidence $_ $_ })
+                products = @($ProductCodes | ForEach-Object {
+                    [ordered]@{ id = $_; registry = Get-RegistryFixtureEvidence (Join-Path $arpRoot $_) }
+                })
+                service = $service | Select-Object Name,DisplayName,Description,PathName,StartMode,StartName,State,ProcessId
+                service_registry = Get-RegistryFixtureEvidence $serviceKey
+            }
+        }
+        foreach ($case in $Cases) {
+            $before = & $snapshot
+            Invoke-InstallerFixture $case.action $case.target $case.log 1603
+            $reason = 'ClassMeshService is already registered. Use the approved Service retirement procedure before any Student MSI change.'
+            $diagnostic = Get-Content -LiteralPath (Join-Path $LogDir "$($case.log).log") -Raw
+            if (-not $diagnostic.Contains($reason, [StringComparison]::Ordinal)) {
+                throw "$($case.log) did not report the registered-Service refusal"
+            }
+            if ($diagnostic -match '(?im)^Action start .*: InstallInitialize\.') {
+                throw "$($case.log) entered the installation transaction"
+            }
+            $after = & $snapshot
+            if (($before | ConvertTo-Json -Depth 9 -Compress) -cne ($after | ConvertTo-Json -Depth 9 -Compress)) {
+                throw "$($case.log) changed install files, MSI packages, product registrations or Service metadata"
+            }
+            Write-MvpNewJson ([ordered]@{
+                operation = $case.log; exit_code = 1603; reason = $reason; before = $before; after = $after
+            }) (Join-Path $LogDir "$($case.log).json")
+            Write-Host "student_service_guard=$($case.log) exit=1603 files_unchanged=true products_unchanged=true service_unchanged=true"
+        }
+    } finally {
+        $created.Dispose()
+        $null = Get-OwnedStoppedService $marker $image
+        Remove-Service -Name $name
+        if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $serviceKey)) {
+            throw 'Owned Student MSI Service fixture survived cleanup'
+        }
+        Write-Host 'student_service_guard_cleanup=verified'
+    }
 }
 
 function Test-InstalledTeacherStartup {
@@ -162,6 +245,84 @@ function Test-InstalledTeacherStartup {
     }
 }
 
+function Test-OrdinaryTeacherStartup {
+    param([string]$Executable)
+    $name = 'cm_' + [guid]::NewGuid().ToString('N').Substring(0, 16)
+    $password = ConvertTo-SecureString ('Aa1!' + [Convert]::ToBase64String(
+        [Security.Cryptography.RandomNumberGenerator]::GetBytes(32))) -AsPlainText -Force
+    $user = $null
+    try {
+        $user = New-LocalUser -Name $name -Password $password -Description 'ClassMesh hosted Teacher startup fixture'
+        $probe = @'
+$ErrorActionPreference = 'Stop'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($admin -or $identity.User.Value -cne '__SID__') { throw 'Expected the ordinary fixture account' }
+} finally { $identity.Dispose() }
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$image = '__EXE__'
+foreach ($mode in 'default', 'check-live') {
+    $info = [Diagnostics.ProcessStartInfo]::new($image)
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    if ($mode -ceq 'check-live') { $info.Arguments = '--check-live' }
+    $app = [Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $app.StandardOutput.ReadToEndAsync()
+        $stderr = $app.StandardError.ReadToEndAsync()
+        if (-not $app.WaitForExit(10000)) { throw "Ordinary Teacher $mode did not exit" }
+        $diagnostic = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
+        if ($app.ExitCode -ne 3 -or $diagnostic -notmatch 'installed Teacher policy unavailable') {
+            throw "Unexpected ordinary Teacher $mode result. Exit $($app.ExitCode). $diagnostic"
+        }
+        [Console]::WriteLine("ordinary_teacher_mode=$mode exit=3 session=$session administrator_token=false")
+        [Console]::WriteLine($diagnostic.Trim())
+    } finally {
+        if (-not $app.HasExited) { $app.Kill(); $null = $app.WaitForExit(5000) }
+        $app.Dispose()
+    }
+}
+'@
+        $probe = $probe.Replace('__SID__', $user.SID.Value).Replace('__EXE__', $Executable.Replace("'", "''"))
+        $command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+        $stdout = Join-Path $LogDir 'teacher-ordinary.stdout.log'
+        $stderr = Join-Path $LogDir 'teacher-ordinary.stderr.log'
+        $options = @{
+            FilePath = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            ArgumentList = "-NoProfile -NonInteractive -EncodedCommand $command"
+            Credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
+            WorkingDirectory = $env:windir
+            RedirectStandardOutput = $stdout; RedirectStandardError = $stderr; PassThru = $true
+        }
+        $process = Start-Process @options
+        try {
+            if (-not $process.WaitForExit(30000)) { throw 'Ordinary Teacher probe did not exit' }
+            $output = Get-Content -LiteralPath $stdout -Raw
+            if ($process.ExitCode -ne 0 -or $output -notmatch 'ordinary_teacher_mode=default exit=3' -or
+                $output -notmatch 'ordinary_teacher_mode=check-live exit=3') {
+                throw "Ordinary Teacher probe failed. Exit $($process.ExitCode). $(Get-Content -LiteralPath $stderr -Raw)"
+            }
+            Write-Host $output.Trim()
+        } finally {
+            if (-not $process.HasExited) {
+                $process.Kill($true)
+                if (-not $process.WaitForExit(5000)) { throw 'Owned ordinary Teacher probe did not exit' }
+            }
+            $process.Dispose()
+        }
+    } finally {
+        $password.Dispose()
+        if ($null -ne $user) {
+            Remove-LocalUser -SID $user.SID
+            if (Get-LocalUser -SID $user.SID -ErrorAction SilentlyContinue) { throw 'Owned Teacher account survived cleanup' }
+            Write-Host 'ordinary_teacher_account_cleanup=verified'
+        }
+    }
+}
+
 function New-RollbackFixture {
     param([string]$Source, [string]$Destination)
     Copy-Item -LiteralPath $Source -Destination $Destination
@@ -216,8 +377,29 @@ try {
             [IO.Directory]::Delete($roleDir, $false)
         }
 
+        if ($role -ceq 'Student') {
+            # The clean hosted Preview MSI must fail through the real native API.
+            $unsignedRejected = $false
+            try {
+                Assert-StableAuthenticodeEvidence (Get-AuthenticodeSignature -LiteralPath $package) ('a' * 64) ('b' * 64) $packageName
+            } catch {
+                if ($_.Exception.Message -notlike 'Stable package embedded Authenticode signature rejected:*') { throw }
+                $unsignedRejected = $true
+            }
+            if (-not $unsignedRejected) { throw 'Stable Authenticode unexpectedly accepted unsigned Preview MSI' }
+            Write-Host 'stable_authenticode_native_unsigned_msi_rejected=true'
+            $freshRefusal = @{action='/i'; target=$package; log='student-service-fresh'}
+            Test-StudentServiceRefusal @($freshRefusal) $products @($package, $upgrade)
+        }
         Invoke-InstallerFixture /i $package "$label-fresh"
         Assert-InstalledProduct $first $role
+        if ($role -ceq 'Student') {
+            Test-StudentServiceRefusal @(
+                @{action='/famus'; target=$oldProduct; log='student-service-repair'}
+                @{action='/i'; target=$upgrade; log='student-service-upgrade'}
+                @{action='/x'; target=$oldProduct; log='student-service-uninstall'}
+            ) $products @($package, $upgrade)
+        }
         if ($role -ceq 'Teacher') {
             foreach ($shortcut in $shortcuts) {
                 if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw "Missing shortcut: $shortcut" }
@@ -250,7 +432,11 @@ try {
     if ($CheckTeacherStartup) {
         # Run after both role lifecycles have independently exercised repair, rollback
         # and upgrade. Use the verified installed Teacher binary from the upgrade.
-        Test-InstalledTeacherStartup (Join-Path $root 'Teacher/classmesh-teacher-ui.exe')
+        Assert-InstalledProduct $second 'Teacher'
+        $teacher = Join-Path $root 'Teacher/classmesh-teacher-ui.exe'
+        Write-Host "installed_teacher_executable_sha256=$((Get-FileHash -LiteralPath $teacher -Algorithm SHA256).Hash.ToLowerInvariant())"
+        Test-OrdinaryTeacherStartup $teacher
+        Test-InstalledTeacherStartup $teacher
     }
     Invoke-InstallerFixture /x ('{' + $second.product_codes.Student + '}') student-uninstall
     Invoke-InstallerFixture /x ('{' + $second.product_codes.Teacher + '}') teacher-uninstall

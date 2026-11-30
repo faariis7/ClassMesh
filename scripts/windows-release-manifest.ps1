@@ -10,7 +10,8 @@ param(
     [string]$ExpectedChecksumsSha256,
     [Security.Cryptography.X509Certificates.X509Certificate2]$SigningCertificate,
     [uri]$BaseUri,
-    [ValidateSet('Teacher','Student')][string]$InstalledRole
+    [ValidateSet('Teacher','Student')][string]$InstalledRole,
+    [string]$TimestampSignerSha256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,6 +21,7 @@ $Channel = $Channel.ToLowerInvariant()
 . (Join-Path $PSScriptRoot 'release-cms-signing.ps1')
 . (Join-Path $PSScriptRoot 'windows-mvp-common.ps1')
 . (Join-Path $PSScriptRoot 'windows-release-profile.ps1')
+. (Join-Path $PSScriptRoot 'windows-release-authenticode.ps1')
 $manifestName = 'installer-release.json'
 $signatureName = 'installer-release.p7s'
 
@@ -38,14 +40,10 @@ function Assert-InstallerReleaseIdentity {
 function Assert-StablePackageSignature {
     param([string]$Path)
     if ($Channel -cne 'stable') { return }
-    if (-not $IsWindows -or $PackageSignerSha256 -notmatch '^[0-9a-f]{64}$') {
-        throw 'Stable release requires Windows and an independently trusted Authenticode signer pin'
-    }
+    if (-not $IsWindows) { throw 'Stable release requires native Windows Authenticode validation' }
+    Assert-StableAuthenticodePins $PackageSignerSha256 $TimestampSignerSha256
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
-    if ($signature.Status -ne 'Valid' -or
-        (Get-Sha256Hex -Bytes $signature.SignerCertificate.RawData) -cne $PackageSignerSha256.ToLowerInvariant()) {
-        throw "Stable package Authenticode signer/status rejected: $([IO.Path]::GetFileName($Path))"
-    }
+    Assert-StableAuthenticodeEvidence $signature $PackageSignerSha256 $TimestampSignerSha256 ([IO.Path]::GetFileName($Path))
 }
 
 function Read-InstallerSignedManifest {
@@ -146,6 +144,10 @@ if ($operation -ceq 'verify') {
         Test-InstalledRolePayload (Read-MvpJson (Join-Path $root 'release-installers.json')) $InstalledRole
     }
 } else {
+    if ($Channel -ceq 'stable') {
+        if (-not $IsWindows) { throw 'Stable release requires native Windows Authenticode validation' }
+        Assert-StableAuthenticodePins $PackageSignerSha256 $TimestampSignerSha256
+    }
     if ($null -eq $BaseUri -or -not $BaseUri.IsAbsoluteUri -or $BaseUri.Scheme -cne 'https' -or
         -not $BaseUri.Host -or $BaseUri.UserInfo -or $BaseUri.Query -or $BaseUri.Fragment -or
         -not $BaseUri.AbsolutePath.EndsWith('/')) {

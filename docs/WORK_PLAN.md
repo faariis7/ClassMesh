@@ -2,6 +2,8 @@
 
 The candidate carries the full M2 to M5 ancestry and consolidates related Windows artifacts in one exact-run kit. Verify each role installer, sender-retirement ownership, portable and native gates, and the complete kit receipt before handoff. Keep the protected, physical and signed deployment gates in #688. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
 
+Draft #781 tracks the consolidated candidate. The native Windows installer job checks all four registered-Service refusals, compares before/after file hashes and registrations, and verifies fixture removal. Stable manifest verification requires independent publisher and timestamp signer pins. Use the linked exact-run evidence to confirm each automated gate.
+
 ## Windows M5 installer and release qualification
 
 The isolated M5 candidate is stacked on Draft [#779](https://github.com/faariis7/ClassMesh/pull/779). It builds distinct native x64 Teacher and Student Preview packages from the same-run MVP receipts. The role-specific MSI stages files through Windows Installer and keeps the protected Student activation procedure separate. See the [M5 administrator and qualification guide](WINDOWS_M5_INSTALLER.md).
