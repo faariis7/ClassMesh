@@ -1,5 +1,21 @@
+#![cfg(feature = "experimental-commercial-synthetic")]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use classmesh_security::commercial_time::{TimeRequest, accept_test_time_anchor};
+use classmesh_security::commercial_time::{
+    TimeCheckpoint, TimeRequest, TimeUncertain, initialize_test_time_anchor,
+    refresh_test_time_anchor,
+};
+fn accept_test_time_anchor(
+    token: &str,
+    kid: &str,
+    key: &[u8],
+    request: TimeRequest<'_>,
+    previous: Option<&TimeCheckpoint>,
+) -> Result<TimeCheckpoint, TimeUncertain> {
+    match previous {
+        None => initialize_test_time_anchor(token, kid, key, request),
+        Some(retained) => refresh_test_time_anchor(token, kid, key, request, Some(retained)),
+    }
+}
 use serde_json::Value;
 
 #[test]
@@ -39,7 +55,8 @@ fn actual_windows_cng_vector_and_monotonic_observation() {
         sent_ms: r["sentTickMs"].as_u64().unwrap(),
         received_ms: r["receivedTickMs"].as_u64().unwrap(),
     };
-    let checkpoint = accept_test_time_anchor(&token, kid, &key, request, None).unwrap();
+    let checkpoint = initialize_test_time_anchor(&token, kid, &key, request).unwrap();
+    assert!(refresh_test_time_anchor(&token, kid, &key, request, None).is_err());
     let floor = 1800000000 + (request.received_ms - request.sent_ms).div_ceil(1000);
     assert_eq!(checkpoint.floor(), floor);
     let later = checkpoint
@@ -181,4 +198,17 @@ fn signed_fresh_challenges_cannot_reduce_retained_time_floor() {
     assert!(accept_test_time_anchor(&sign(&duplicate), kid, key, request, None).is_err());
     let noncanonical = payload(request, 1000).replace(":1000", ": 1000");
     assert!(accept_test_time_anchor(&sign(&noncanonical), kid, key, request, None).is_err());
+}
+
+#[test]
+fn enrolled_refresh_never_treats_lost_checkpoint_as_fresh() {
+    use classmesh_security::commercial_time::refresh_test_time_anchor;
+    let request = TimeRequest {
+        device: "synthetic-device",
+        challenge: "11111111-1111-4111-8111-111111111111",
+        boot: "22222222-2222-4222-8222-222222222222",
+        sent_ms: 100,
+        received_ms: 101,
+    };
+    assert!(refresh_test_time_anchor("unused", "test-time-core", &[], request, None).is_err());
 }

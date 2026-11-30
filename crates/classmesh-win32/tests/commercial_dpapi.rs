@@ -1,8 +1,16 @@
-#![cfg(windows)]
+#![cfg(all(windows, feature = "experimental-commercial-synthetic"))]
 use classmesh_win32::commercial_dpapi::{protect_test_checkpoint, unprotect_test_checkpoint};
 
 #[test]
 fn native_dpapi_current_user_exact_device_scope_and_bounds() {
+    let maximum = vec![0x42; 65536];
+    let maximum_cipher = protect_test_checkpoint("synthetic-device", &maximum).unwrap();
+    assert_eq!(
+        unprotect_test_checkpoint("synthetic-device", &maximum_cipher)
+            .unwrap()
+            .as_slice(),
+        maximum.as_slice()
+    );
     let data = b"synthetic Core grant/time checkpoint";
     let ciphertext = protect_test_checkpoint("synthetic-device", data).unwrap();
     assert_ne!(ciphertext.as_slice(), data);

@@ -85,7 +85,7 @@ fn equivalent_digest(token: &str) -> Option<[u8; 32]> {
 /// A missing checkpoint is permissible only for explicit fresh synthetic
 /// enrollment. Never interpret storage failure/deletion as fresh enrollment.
 /// The expected identity, key and time are independently supplied by caller.
-pub fn advance_test_grant(
+fn advance_inner(
     token: &str,
     kid: &str,
     key: &[u8],
@@ -136,4 +136,27 @@ pub fn advance_test_grant(
         }
     }
     Ok(AdvanceResult::Accepted(candidate))
+}
+
+/// Explicit fresh synthetic enrollment, not a recovery path.
+pub fn initialize_test_grant(
+    token: &str,
+    kid: &str,
+    key: &[u8],
+    identity: GrantIdentity<'_>,
+    trusted_now: u64,
+) -> Result<AdvanceResult, AdvanceError> {
+    advance_inner(token, kid, key, identity, trusted_now, None)
+}
+/// Enrolled advancement requires retained state. Missing state fails closed.
+pub fn advance_test_grant(
+    token: &str,
+    kid: &str,
+    key: &[u8],
+    identity: GrantIdentity<'_>,
+    trusted_now: u64,
+    previous: Option<&GrantCheckpoint>,
+) -> Result<AdvanceResult, AdvanceError> {
+    let retained = previous.ok_or(AdvanceError::InvalidCheckpoint)?;
+    advance_inner(token, kid, key, identity, trusted_now, Some(retained))
 }

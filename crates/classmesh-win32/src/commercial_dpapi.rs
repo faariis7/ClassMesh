@@ -33,16 +33,24 @@ fn blob(bytes: &mut [u8]) -> CRYPT_INTEGER_BLOB {
         pbData: bytes.as_mut_ptr(),
     }
 }
-struct Output(CRYPT_INTEGER_BLOB);
+fn validated_output_length(nonnull: bool, reported: u32, maximum: usize) -> io::Result<usize> {
+    let length = reported as usize;
+    if !nonnull || length == 0 || length > maximum {
+        return Err(invalid());
+    }
+    Ok(length)
+}
+struct Output {
+    pointer: std::ptr::NonNull<u8>,
+    length: usize,
+}
 impl Drop for Output {
     fn drop(&mut self) {
-        if !self.0.pbData.is_null() {
-            // SAFETY: successful DPAPI supplies a LocalAlloc-owned buffer of
-            // cbData bytes. Own it once, erase before freeing with LocalFree.
-            unsafe {
-                slice::from_raw_parts_mut(self.0.pbData, self.0.cbData as usize).zeroize();
-                LocalFree(self.0.pbData.cast());
-            }
+        // SAFETY: only a validated successful DPAPI allocation is owned;
+        // the stored length has already been bounded before any slice.
+        unsafe {
+            slice::from_raw_parts_mut(self.pointer.as_ptr(), self.length).zeroize();
+            LocalFree(self.pointer.as_ptr().cast());
         }
     }
 }
@@ -89,14 +97,26 @@ fn transform(scope: &str, bytes: &[u8], protect: bool) -> io::Result<Zeroizing<V
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    let output = Output(output);
-    if output.0.pbData.is_null() || output.0.cbData == 0 || output.0.cbData as usize > output_max {
-        return Err(invalid());
-    }
-    // SAFETY: successful DPAPI's owned output is non-null and exact-length;
-    // copy within the bound before its owner zeroizes and frees it.
-    let result =
-        unsafe { slice::from_raw_parts(output.0.pbData, output.0.cbData as usize).to_vec() };
+    let length = match validated_output_length(!output.pbData.is_null(), output.cbData, output_max)
+    {
+        Ok(length) => length,
+        Err(error) => {
+            // SAFETY: the successful API call owns a LocalAlloc pointer if
+            // non-null. Rejected metadata must never form a slice.
+            if !output.pbData.is_null() {
+                unsafe {
+                    LocalFree(output.pbData.cast());
+                }
+            }
+            return Err(error);
+        }
+    };
+    let output = Output {
+        pointer: std::ptr::NonNull::new(output.pbData).ok_or_else(invalid)?,
+        length,
+    };
+    // SAFETY: validated successful output, exact bounded allocation.
+    let result = unsafe { slice::from_raw_parts(output.pointer.as_ptr(), output.length).to_vec() };
     Ok(Zeroizing::new(result))
 }
 /// CurrentUser protection, fixed testing-only entropy domain + device scope.
@@ -108,4 +128,20 @@ pub fn protect_test_checkpoint(scope: &str, plain: &[u8]) -> io::Result<Vec<u8>>
 /// generation/digest and semantics. No fallback or durable anchor provided.
 pub fn unprotect_test_checkpoint(scope: &str, cipher: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     transform(scope, cipher, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejected_output_metadata_never_yields_a_slice_length() {
+        assert_eq!(
+            validated_output_length(true, 65_536, 65_536).unwrap(),
+            65_536
+        );
+        assert!(validated_output_length(false, 1, MAX_PLAIN).is_err());
+        assert!(validated_output_length(true, 0, MAX_PLAIN).is_err());
+        assert!(validated_output_length(true, 65_537, MAX_PLAIN).is_err());
+        assert!(validated_output_length(true, u32::MAX, MAX_PLAIN).is_err());
+    }
 }

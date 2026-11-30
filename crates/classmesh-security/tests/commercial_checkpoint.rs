@@ -1,7 +1,24 @@
+#![cfg(feature = "experimental-commercial-synthetic")]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use classmesh_security::commercial_checkpoint::{AdvanceError, AdvanceResult, advance_test_grant};
+use classmesh_security::commercial_checkpoint::{
+    AdvanceError, AdvanceResult, GrantCheckpoint, advance_test_grant as refresh_grant,
+    initialize_test_grant,
+};
 use classmesh_security::commercial_grant::{GrantIdentity, GrantRole};
 use serde_json::Value;
+fn advance_test_grant(
+    token: &str,
+    kid: &str,
+    key: &[u8],
+    identity: GrantIdentity<'_>,
+    now: u64,
+    previous: Option<&GrantCheckpoint>,
+) -> Result<AdvanceResult, AdvanceError> {
+    match previous {
+        None => initialize_test_grant(token, kid, key, identity, now),
+        Some(retained) => refresh_grant(token, kid, key, identity, now, Some(retained)),
+    }
+}
 
 fn fixture() -> Value {
     let mut v: Value =
@@ -47,6 +64,10 @@ fn authenticated_progression_denies_rollback_expired_and_wrong_identity() {
     let kid = v["kid"].as_str().unwrap();
     let initial = token(&v, "initial");
     let renewed = token(&v, "renewed");
+    assert_eq!(
+        refresh_grant(initial, kid, &key, identity(), 1800000000, None),
+        Err(AdvanceError::InvalidCheckpoint)
+    );
     let AdvanceResult::Accepted(first) =
         advance_test_grant(initial, kid, &key, identity(), 1800000000, None).unwrap()
     else {

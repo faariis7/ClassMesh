@@ -1,3 +1,4 @@
+#![cfg(feature = "experimental-commercial-synthetic")]
 use classmesh_security::commercial_protected_reference::{
     BlobSlot, ProtectedReference, select_committed_blob,
 };

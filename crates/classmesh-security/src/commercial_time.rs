@@ -68,7 +68,7 @@ struct Anchor {
 /// Caller supplies independently pinned time key and exact request context.
 /// The prior checkpoint must be independently protected; None is only fresh
 /// synthetic enrollment, not recovery after storage loss.
-pub fn accept_test_time_anchor(
+fn accept_test_time_anchor(
     token: &str,
     kid: &str,
     key: &[u8],
@@ -155,4 +155,27 @@ pub fn accept_test_time_anchor(
         anchor_floor: floor,
         floor,
     })
+}
+
+/// Explicit fresh synthetic enrollment. Never use this after loss of enrolled
+/// state. The lab does not authenticate an actual enrollment authority.
+pub fn initialize_test_time_anchor(
+    token: &str,
+    kid: &str,
+    key: &[u8],
+    request: TimeRequest<'_>,
+) -> Result<TimeCheckpoint, TimeUncertain> {
+    accept_test_time_anchor(token, kid, key, request, None)
+}
+/// Refresh of an enrolled synthetic device. Missing retained state is uncertain,
+/// even when the replacement signature and all request data are valid.
+pub fn refresh_test_time_anchor(
+    token: &str,
+    kid: &str,
+    key: &[u8],
+    request: TimeRequest<'_>,
+    previous: Option<&TimeCheckpoint>,
+) -> Result<TimeCheckpoint, TimeUncertain> {
+    let retained = previous.ok_or(TimeUncertain)?;
+    accept_test_time_anchor(token, kid, key, request, Some(retained))
 }

@@ -1,3 +1,4 @@
+#![cfg(feature = "experimental-commercial-synthetic")]
 use classmesh_security::commercial_grant::{
     GrantIdentity, GrantRole, GrantStatus, verify_test_grant,
 };
