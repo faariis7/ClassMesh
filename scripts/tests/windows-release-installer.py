@@ -26,6 +26,12 @@ class InstallerAuthoring(unittest.TestCase):
         build = (AUTHORING.parents[2] / "scripts" / "windows-release-installer-build.ps1").read_text()
         self.assertIn("& $Wix @buildArgs", build)
 
+    def test_stable_build_checks_exact_payload_signatures_before_wix(self):
+        build = (AUTHORING.parents[2] / "scripts" / "windows-release-installer.ps1").read_text()
+        self.assertLess(build.index("Assert-StableAuthenticodeFile $path"),
+                        build.index("New-WindowsRoleMsis $Wix"))
+        self.assertIn("Assert-StableAuthenticodePins $PackageSignerSha256 $TimestampSignerSha256", build)
+
     def test_native_transaction_can_restore_previous_product(self):
         upgrade = self.package.find("w:MajorUpgrade", NS)
         self.assertEqual(self.package.get("Scope"), "perMachine")

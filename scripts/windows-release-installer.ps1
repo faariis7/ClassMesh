@@ -8,7 +8,9 @@ param(
     [Parameter(Mandatory)][ValidateSet('preview','stable')][string]$Channel,
     [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][long]$ReleaseSequence,
-    [Parameter(Mandatory)][string]$Wix
+    [Parameter(Mandatory)][string]$Wix,
+    [string]$PackageSignerSha256,
+    [string]$TimestampSignerSha256
 )
 
 Set-StrictMode -Version Latest
@@ -17,7 +19,9 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'phase13-service-worker-bundle.ps1') -Mode Help -BundleDir $BundleDir 6>$null | Out-Null
 . (Join-Path $PSScriptRoot 'windows-release-profile.ps1')
 . (Join-Path $PSScriptRoot 'windows-release-installer-build.ps1')
+. (Join-Path $PSScriptRoot 'windows-release-authenticode.ps1')
 $Channel = $Channel.ToLowerInvariant()
+if ($Channel -ceq 'stable') { Assert-StableAuthenticodePins $PackageSignerSha256 $TimestampSignerSha256 }
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $context = Get-MvpCiContext $repo
@@ -53,6 +57,7 @@ try {
     foreach ($key in $payloads.Keys) {
         $path = $payloads[$key]
         Assert-X64Pe $path
+        if ($Channel -ceq 'stable') { Assert-StableAuthenticodeFile $path $PackageSignerSha256 $TimestampSignerSha256 }
         $name = [IO.Path]::GetFileName($path)
         $evidence = Get-MvpFileEvidence $path $name
         if ($key -cin @('ServiceExe','ProvisionerExe')) {

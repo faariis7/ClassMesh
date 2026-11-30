@@ -4,6 +4,8 @@ The release kit binds the Preview MSIs, MVP ZIP, protected tools and CycloneDX i
 
 The release kit verifier checks project, target and root, then requires unique component and dependency identifiers and resolved dependency edges. Stable MSI verification requires valid embedded Windows Authenticode, a pinned publisher and a pinned timestamp certificate with critical timestamp-only usage. The policy regression uses in-memory certificates. Hosted Windows checks the actual unsigned MSI and publishes the Student refusal and Teacher startup logs. Approved signed installation and protected runtime remain open in #688.
 
+The [advanced qualification](WINDOWS_ADVANCED_QUALIFICATION.md) records 268 certificate-authenticated loopback connections, 2,144 control acknowledgments and an impaired media queue draining to zero. The operator guides are staged with offline links or exact-commit source links. Use the kit's operator index and the linked native CI evidence when qualifying installation.
+
 ## Windows M5 candidate
 
 The candidate implements role-specific native Windows MSI authoring, independent preview/stable installation identities, and a signed release manifest and discovery CLI. The Windows workflow records executable hashes and Cargo inventories and exercises installation lifecycle in an isolated hosted runner. Program Files staging leaves protected activation with the existing Service qualification procedure. The Teacher now expires recent egress and pressure labels, and the retirement test covers a native sender that remains pending at its deadline.

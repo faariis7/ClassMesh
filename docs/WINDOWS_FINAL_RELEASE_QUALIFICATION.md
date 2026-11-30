@@ -4,6 +4,8 @@ This branch integrates M2 [#776](https://github.com/faariis7/ClassMesh/pull/776)
 
 ## Take delivery from one Actions run
 
+The [operator index](WINDOWS_OPERATOR_INDEX.md) lists the guides included in the extracted kit. Links that require source files open the immutable commit recorded in the kit receipt. The guide set follows the independent operator-documentation companion and is staged from the current checkout.
+
 Use the completed exact-head CI on the release integration PR. Download `classmesh-windows-preview-release-kit` from that run. Get `release_kit_receipt_sha256` from the same Windows Build step through the authenticated GitHub session. Keep the source SHA, run ID, run attempt and receipt pin with the package.
 
 Preview 0.0.2933 from #782 verified 40 files against receipt SHA-256 `3915ded125cea3224418ac979b587959b8587e8f3a714ea5e8398a19f8e71c21`. The #783 graph verifier also passed against those same published files. The Stable policy regression reproduced acceptance without a timestamp signer pin before enforcement and passed ten cases after enforcement. The consolidated candidate's measured results and artifact reference are recorded with its exact source SHA in [Draft #781](https://github.com/faariis7/ClassMesh/pull/781) and [Issue #688](https://github.com/faariis7/ClassMesh/issues/688). [Preview 0.0.2933 evidence](https://github.com/faariis7/ClassMesh/issues/688#issuecomment-7263203206)
@@ -29,6 +31,8 @@ signtool verify /pa /all /tw /v $Package
 
 4. Recreate the signed-stage MSI and binary hash inventory after signing. Independently approve its `SHA256SUMS` pin before producing the detached CMS pair. Verify both MSIs with the independently distributed CMS signer, `-PackageSignerSha256`, `-TimestampSignerSha256` and Stable floor. The consumer uses the Windows Authenticode result and the associated timestamp certificate to enforce both identity pins and the timestamp EKU. Keep the producer's RFC 3161 SHA-256 SignTool evidence with the exact signed assets. Publish exact immutable verified assets under the approved origin only after disposable signed installation and protected acceptance. [Microsoft SignTool documentation](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
 5. Deploy using the [administrator guide](WINDOWS_M5_INSTALLER.md) and capture logs, installed hashes, exact ProductCodes, ordinary-user denial and startup, Worker health and teardown. After accepting the new package, commit the sequence floor in the protected deployment system. To roll back an accepted release, qualify the previously approved code under a newer MSI version and sequence. Keep protected machine epochs intact.
+
+The Stable MSI build requires the publisher and timestamp pins for the exact Teacher, Service, Worker and provisioner files while they are held for packaging. The byte inventory in `release-installers.json` is covered by detached CMS together with both finished MSI hashes. Verify with `-InstalledRole Teacher` and `-InstalledRole Student` after installation. For Stable, this compares each installed file to that inventory and checks its Authenticode signature while denying concurrent file writes and deletion. Enrollment tooling requires its own protected approval and exact image verification.
 
 ## Remaining acceptance evidence
 

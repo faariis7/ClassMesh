@@ -10,6 +10,20 @@ import windows_release_kit as kit
 
 
 class KitReceiptTests(unittest.TestCase):
+    def test_operator_guides_have_offline_or_immutable_source_links(self):
+        source = Path(__file__).resolve().parents[2]
+        revision = "a" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            kit.stage_operator_docs(source, root, revision)
+            index = (root / "docs/WINDOWS_OPERATOR_INDEX.md").read_text(encoding="utf-8")
+            self.assertIn("](WINDOWS_M5_INSTALLER.md)", index)
+            self.assertTrue((root / "tools/classmesh-lab/WINDOWS_TEACHER_LIVE.md").is_file())
+            multicast = (root / "tools/classmesh-lab/docs/MULTICAST_DELIVERY_DIAGNOSTIC.md").read_text(encoding="utf-8")
+            self.assertIn(
+                f"https://github.com/faariis7/ClassMesh/blob/{revision}/tools/classmesh-lab/src/bin/classmesh-multicast-probe.rs",
+                multicast)
+
     def test_inventory_rejects_changed_or_unindexed_file(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

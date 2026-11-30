@@ -27,15 +27,19 @@ $names = @{TeacherExe='classmesh-teacher-ui.exe'; ServiceExe='classmesh-service.
     WorkerExe='classmesh-worker.exe'; ProvisionerExe='classmesh-trusted-provision.exe'}
 $source = (Get-Item -LiteralPath (Join-Path $scripts '../packaging/windows/ClassMesh.wxs')).FullName
 $minimum = Get-BuildToolsetVersion
-$directories = foreach ($version in @('0.0.1','0.0.2')) {
+$directories = foreach ($version in @('0.0.1','0.0.2','0.0.3','0.0.4')) {
     $fixture = if ($version -ceq '0.0.1') { $firstFixture } else { $secondFixture }
     $payloads = [ordered]@{ TeacherExe = $fixture; ServiceExe = $fixture; WorkerExe = $fixture; ProvisionerExe = $fixture }
     $evidence = [ordered]@{}
     foreach ($key in $payloads.Keys) { $evidence[$key] = Get-MvpFileEvidence $fixture $names[$key] }
     $out = (New-Item -ItemType Directory -Path (Join-Path $root $version)).FullName
-    $codes = New-WindowsRoleMsis $Wix $source $out preview $version $minimum $payloads
+    # Require an unavailable runtime through the real MSI search. Leave the
+    # runner's installed Visual C++ DLLs untouched.
+    $required = if ($version -ceq '0.0.3') { [version]'999.0.0.0' } else { $minimum }
+    $channel = if ($version -ceq '0.0.4') { 'stable' } else { 'preview' }
+    $codes = New-WindowsRoleMsis $Wix $source $out $channel $version $required $payloads
     Write-MvpNewJson ([ordered]@{
-        channel='preview'; version=$version; source_revision=$env:GITHUB_SHA
+        channel=$channel; version=$version; source_revision=$env:GITHUB_SHA
         product_codes=$codes; payloads=$evidence
     }) (Join-Path $out 'release-installers.json')
     foreach ($package in Get-ChildItem -LiteralPath $out -Filter '*.msi') {
@@ -46,4 +50,4 @@ $directories = foreach ($version in @('0.0.1','0.0.2')) {
 }
 # These packages use an inert-for-this-test Windows PE as file payload. This measures
 # installer behavior only. The exact ClassMesh packages are exercised separately.
-& (Join-Path $PSScriptRoot 'windows-release-installer-native.ps1') -PackageDir $directories[0] -UpgradeDir $directories[1] -LogDir (Join-Path $root 'logs')
+& (Join-Path $PSScriptRoot 'windows-release-installer-native.ps1') -PackageDir $directories[0] -UpgradeDir $directories[1] -UnsupportedRuntimeDir $directories[2] -StableFixtureDir $directories[3] -LogDir (Join-Path $root 'logs')

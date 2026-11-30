@@ -840,6 +840,18 @@ jobs:
             Wix = (Join-Path $toolDir 'wix.exe')
           }
           $sequence = [long]$env:GITHUB_RUN_NUMBER
+          $rejected = $false
+          $stableOutput = Join-Path $env:RUNNER_TEMP 'classmesh-unsigned-stable-probe'
+          try {
+            $stableInputs = $inputs.Clone()
+            $stableInputs.Channel = 'stable'
+            ./scripts/windows-release-installer.ps1 @stableInputs -ReleaseSequence $sequence -Version "0.0.$sequence" -OutputDir $stableOutput -PackageSignerSha256 ('a' * 64) -TimestampSignerSha256 ('b' * 64)
+          } catch {
+            if ($_.Exception.Message -notlike 'Stable package embedded Authenticode signature rejected:*') { throw }
+            $rejected = $true
+          }
+          if (-not $rejected -or (Test-Path -LiteralPath $stableOutput)) { throw 'Stable build accepted an unsigned source image' }
+          Write-Host 'stable_unsigned_source_image_rejected=true'
           ./scripts/windows-release-installer.ps1 @inputs -ReleaseSequence $sequence -Version "0.0.$sequence" -OutputDir windows-msi-output
           # A second version exists only in the disposable runner for upgrade and rollback tests.
           $next = $sequence + 1

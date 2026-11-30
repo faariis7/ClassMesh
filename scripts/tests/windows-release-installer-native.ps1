@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory)][string]$PackageDir,
     [Parameter(Mandatory)][string]$UpgradeDir,
     [Parameter(Mandatory)][string]$LogDir,
+    [string]$UnsupportedRuntimeDir,
+    [string]$StableFixtureDir,
     [switch]$CheckTeacherStartup
 )
 
@@ -24,6 +26,7 @@ if ($first.channel -cne 'preview' -or $second.channel -cne 'preview' -or
     throw 'Native fixture requires two same-source preview versions'
 }
 $root = Join-Path $env:ProgramFiles 'ClassMesh Preview'
+$stableRoot = Join-Path $env:ProgramFiles 'ClassMesh'
 if ((Test-Path -LiteralPath $root) -or (Get-Service ClassMeshService -ErrorAction SilentlyContinue)) {
     throw 'Expected a clean disposable runner'
 }
@@ -32,25 +35,32 @@ $shortcutName = 'ClassMesh Teacher (Preview).lnk'
 $shortcuts = @('CommonDesktopDirectory','CommonPrograms') | ForEach-Object {
     Join-Path ([Environment]::GetFolderPath($_)) $shortcutName
 }
+if ($StableFixtureDir -and (Test-Path -LiteralPath $stableRoot)) { throw 'Stable fixture needs a clean destination' }
+$stableShortcuts = @($shortcuts | ForEach-Object { $_.Replace('(Preview).lnk','(Stable).lnk') })
+if ($StableFixtureDir) {
+    foreach ($shortcut in $stableShortcuts) {
+        if (Test-Path -LiteralPath $shortcut) { throw 'Existing ClassMesh Stable shortcut found' }
+    }
+}
 foreach ($shortcut in $shortcuts) {
     if (Test-Path -LiteralPath $shortcut) { throw 'Existing ClassMesh shortcut found' }
 }
 
 function Invoke-InstallerFixture {
-    param([string]$Action, [string]$Target, [string]$Name, [int]$Expected = 0, [string]$Extra = '')
+    param([string]$Action, [string]$Target, [string]$Name, [int[]]$Expected = @(0), [string]$Extra = '')
     $log = Join-Path $LogDir "$Name.log"
     $command = "$Action `"$Target`" /qn /norestart /L*v `"$log`" $Extra"
     $process = Start-Process -FilePath "$env:windir\System32\msiexec.exe" -ArgumentList $command -PassThru
     try {
         if (-not $process.WaitForExit(120000)) { throw "Windows Installer did not exit: $Name" }
-        if ($process.ExitCode -ne $Expected) {
+        if ($process.ExitCode -notin $Expected) {
             if (Test-Path -LiteralPath $log) {
                 Select-String -LiteralPath $log -Pattern 'Return value 3','Error','already','Redistributable' -Context 2 |
                     Select-Object -Last 12 | Out-Host
             }
             throw "$Name exited $($process.ExitCode), expected $Expected"
         }
-        Write-Host "msi_fixture=$Name exit=$Expected"
+        Write-Host "msi_fixture=$Name exit=$($process.ExitCode)"
     } finally { $process.Dispose() }
 }
 
@@ -272,6 +282,16 @@ function New-RollbackFixture {
 
 $products = @()
 $brokenPackages = @()
+$unsupportedRuntime = if ($UnsupportedRuntimeDir) {
+    Read-MvpJson (Join-Path $UnsupportedRuntimeDir 'release-installers.json')
+}
+$stable = if ($StableFixtureDir) {
+    $fixture = Read-MvpJson (Join-Path $StableFixtureDir 'release-installers.json')
+    if ($fixture.channel -cne 'stable' -or $fixture.source_revision -cne $first.source_revision) {
+        throw 'Expected a same-source Stable authoring fixture'
+    }
+    $fixture
+}
 $sharedCanary = Join-Path $root 'outside-role-ownership.txt'
 try {
     $null = New-Item -ItemType Directory -Path $root
@@ -287,6 +307,19 @@ try {
         $nextProduct = '{' + $second.product_codes.$role + '}'
         $products += @($oldProduct, $nextProduct)
         $roleDir = Join-Path $root $role
+
+        if ($UnsupportedRuntimeDir) {
+            $fixtureProduct = '{' + $unsupportedRuntime.product_codes.$role + '}'
+            $products += $fixtureProduct
+            $fixtureName = "$label-unsupported-vc-runtime"
+            Invoke-InstallerFixture /i (Join-Path $UnsupportedRuntimeDir $packageName) $fixtureName 1603
+            $log = Get-Content -LiteralPath (Join-Path $LogDir "$fixtureName.log") -Raw
+            if ($log -cnotmatch 'Install or update the Microsoft Visual C\+\+ v14 x64 Redistributable' -or
+                (Test-Path -LiteralPath (Join-Path $arpRoot $fixtureProduct)) -or (Test-Path -LiteralPath $roleDir)) {
+                throw "$role VC runtime denial did not leave a clean installation"
+            }
+            Write-Host "installer_unsupported_runtime=$label exit=1603 clean=true"
+        }
 
         $null = New-Item -ItemType Directory -Path $roleDir
         $canary = Join-Path $roleDir 'unowned.txt'
@@ -315,6 +348,21 @@ try {
         }
         Invoke-InstallerFixture /i $package "$label-fresh"
         Assert-InstalledProduct $first $role
+        if ($null -ne $stable) {
+            $stableProduct = '{' + $stable.product_codes.$role + '}'
+            if ($stableProduct -in @($oldProduct,$nextProduct)) { throw 'Preview/Stable ProductCode collision' }
+            $products += $stableProduct
+            Invoke-InstallerFixture /i (Join-Path $StableFixtureDir $packageName) "$label-stable-fixture"
+            Assert-InstalledProduct $stable $role
+            Assert-InstalledProduct $first $role
+            Invoke-InstallerFixture /x $stableProduct "$label-stable-fixture-remove"
+            if ((Test-Path -LiteralPath (Join-Path $stableRoot $role)) -or
+                (Test-Path -LiteralPath (Join-Path $arpRoot $stableProduct))) {
+                throw "$role Stable fixture survived removal"
+            }
+            Assert-InstalledProduct $first $role
+            Write-Host "installer_channel_isolation=$label preview_unchanged=true stable_removed=true"
+        }
         if ($role -ceq 'Student') {
             Test-StudentServiceRefusal @(
                 @{action='/famus'; target=$oldProduct; log='student-service-repair'}
@@ -327,6 +375,18 @@ try {
                 if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw "Missing shortcut: $shortcut" }
             }
         }
+        $invalidRepair = Join-Path ([IO.Path]::GetTempPath()) ("ClassMesh-invalid-repair-$([guid]::NewGuid()).msi")
+        $brokenPackages += $invalidRepair
+        [IO.File]::WriteAllText($invalidRepair, 'This fixture is not a Windows Installer database.')
+        $arpPath = Join-Path $arpRoot $oldProduct
+        $beforeRepair = Get-RegistryFixtureEvidence $arpPath | ConvertTo-Json -Depth 6 -Compress
+        Invoke-InstallerFixture /famus $invalidRepair "$label-corrupt-repair" @(1619,1620)
+        Assert-InstalledProduct $first $role
+        $afterRepair = Get-RegistryFixtureEvidence $arpPath | ConvertTo-Json -Depth 6 -Compress
+        if ($beforeRepair -cne $afterRepair -or (Test-Path -LiteralPath (Join-Path $arpRoot $nextProduct))) {
+            throw "$role invalid repair changed product registrations"
+        }
+        Write-Host "installer_corrupt_repair=$label hashes_unchanged=true registration_unchanged=true"
         # Remove every owned binary so repair proves each payload is restored.
         foreach ($file in Get-ChildItem -LiteralPath $roleDir -Filter '*.exe' -File) {
             Remove-Item -LiteralPath $file.FullName
@@ -383,5 +443,11 @@ try {
     }
     foreach ($broken in $brokenPackages) {
         if (Test-Path -LiteralPath $broken) { Remove-Item -LiteralPath $broken }
+    }
+    if ($StableFixtureDir) {
+        foreach ($shortcut in $stableShortcuts) {
+            if (Test-Path -LiteralPath $shortcut) { throw 'Stable fixture shortcut survived removal' }
+        }
+        if ([IO.Directory]::Exists($stableRoot)) { [IO.Directory]::Delete($stableRoot, $false) }
     }
 }

@@ -179,6 +179,10 @@ try {
                 Assert-True ($code -eq 1 -and $result.runtime.status -eq 'FAILED') 'missing runtime was not recorded'
                 Assert-True ($null -ne $result.observation -and $null -ne $result.decision) 'runtime failure suppressed read-only Windows observations'
                 Assert-True ($result.teacher.status -eq 'NOT_REQUESTED') 'Diagnose attempted a Teacher launch'
+                Assert-True ($result.host.os_architecture -and $result.host.os_version) 'Windows host identity was not collected'
+                Assert-True ($null -ne $result.host.authenticode.'classmesh-teacher-ui.exe') 'Authenticode status was not collected'
+                Assert-True ($result.caller.PSObject.Properties.Name -notcontains 'user') 'diagnostic report contains the account name'
+                Assert-True ($result.observation.enrollment.PSObject.Properties.Name -notcontains 'declared_principal_id') 'diagnostic report contains the enrollment principal'
             } finally { if (Test-Path $report) { Remove-Item -LiteralPath $report -Recurse -Force } }
         }
     }

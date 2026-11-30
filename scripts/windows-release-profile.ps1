@@ -36,7 +36,7 @@ function Get-InstallerProductCode {
 }
 
 function Test-InstalledRolePayload {
-    param($Receipt, [ValidateSet('Teacher','Student')][string]$Role)
+    param($Receipt, [ValidateSet('Teacher','Student')][string]$Role, [scriptblock]$ImageVerification)
     $profile = Get-InstallerRoleProfile $Receipt.channel $Role
     $programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
     $root = (Get-MvpBundleDirectory (Join-Path $programFiles "$($profile.InstallRoot)/$Role")).FullName
@@ -49,10 +49,19 @@ function Test-InstalledRolePayload {
     foreach ($key in $expected.Keys) {
         $name = $expected[$key]
         $file = $Receipt.payloads.$key
-        $actual = Get-MvpFileEvidence (Join-Path $root $name) $name
-        if ($file.path -cne $name -or $file.bytes -ne $actual.bytes -or $file.sha256 -cne $actual.sha256) {
-            throw "Installed file differs from release: $name"
+        $path = Join-Path $root $name
+        $lease = if ($null -ne $ImageVerification) {
+            [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         }
-        Write-Host "installed_file=$name sha256=$($actual.sha256)"
+        try {
+            $actual = Get-MvpFileEvidence $path $name
+            if ($file.path -cne $name -or $file.bytes -ne $actual.bytes -or $file.sha256 -cne $actual.sha256) {
+                throw "Installed file differs from release: $name"
+            }
+            if ($null -ne $ImageVerification) { & $ImageVerification $path }
+            Write-Host "installed_file=$name sha256=$($actual.sha256)"
+        } finally {
+            if ($null -ne $lease) { $lease.Dispose() }
+        }
     }
 }

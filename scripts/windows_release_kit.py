@@ -2,9 +2,11 @@
 import argparse
 import hashlib
 import json
+import posixpath
 import re
 import zipfile
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote, unquote
 
 RECEIPT = "kit-receipt.json"
 ZIP = "classmesh-windows-mvp-x64.zip"
@@ -14,6 +16,43 @@ MSI_FILES = {
 }
 HASH = re.compile(r"[0-9a-f]{64}")
 MAX_JSON = 4 * 1024 * 1024
+OPERATOR_DOCS = frozenset({
+    "docs/WINDOWS_OPERATOR_INDEX.md", "docs/WINDOWS_M5_INSTALLER.md",
+    "docs/WINDOWS_ADVANCED_QUALIFICATION.md",
+    "docs/WINDOWS_FINAL_RELEASE_QUALIFICATION.md", "docs/WINDOWS_RUNTIME_PLAN.md",
+    "docs/WINDOWS_MVP_QUICKSTART.md", "docs/PHASE11_TEACHER_UI_SMOKE.md",
+    "docs/PHASE13_SERVICE_WORKER_PREREQUISITES.md", "docs/decisions/0009-teacher-roster-trust.md",
+    "docs/M3_INSTALLED_PRESENTATION_QUALIFICATION.md", "docs/M3_ASYNC_H264_HARDWARE_QUALIFICATION.md",
+    "docs/M4_RUNTIME_RECOVERY_QUALIFICATION.md", "docs/PHASE4_TWO_PC_QUALIFICATION.md",
+    "tools/classmesh-lab/WINDOWS_TEACHER_LIVE.md", "tools/classmesh-lab/WINDOWS_LAB_CA.md",
+    "tools/classmesh-lab/docs/MULTICAST_DELIVERY_DIAGNOSTIC.md",
+})
+LOCAL_MARKDOWN_LINK = re.compile(r"(?<=\]\()([.\w%/-]+)(#[^)\s]+)?(?=\))")
+
+
+def stage_operator_docs(source, root, revision):
+    """Keep shipped guide links offline and pin repository-only destinations."""
+    for name in sorted(OPERATOR_DOCS):
+        def resolve(match):
+            relative = unquote(match[1])
+            if relative.startswith("//"):
+                return match[0]
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(name), relative))
+            if target.startswith(("../", "/")) or target == "..":
+                raise ValueError(f"Operator guide link leaves repository: {name}: {relative}")
+            if target in OPERATOR_DOCS:
+                return match[0]
+            path = source / target
+            if not path.exists():
+                raise ValueError(f"Missing operator guide destination: {name}: {relative}")
+            kind = "tree" if path.is_dir() else "blob"
+            return f"https://github.com/faariis7/ClassMesh/{kind}/{revision}/{quote(target)}{match[2] or ''}"
+
+        document = (source / name).read_text(encoding="utf-8-sig")
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(LOCAL_MARKDOWN_LINK.sub(resolve, document))
 
 
 def sha_stream(stream):
@@ -215,6 +254,7 @@ def main():
     parser.add_argument("--ci-run-id", required=True)
     parser.add_argument("--ci-run-attempt", required=True)
     parser.add_argument("--expected-receipt-sha256")
+    parser.add_argument("--operator-source", type=Path, help="stage operator guides from the exact source checkout")
     args = parser.parse_args()
     context = {field: getattr(args, field) for field in ("source_revision", "ci_run_id", "ci_run_attempt")}
     if (not re.fullmatch(r"[0-9a-f]{40}", args.source_revision)
@@ -227,6 +267,8 @@ def main():
             raise ValueError("Release kit must be a real directory")
         if args.mode == "verify" and args.expected_receipt_sha256 != sha_file(receipt):
             raise ValueError("Release kit receipt differs from the trusted SHA-256 pin")
+        if args.mode == "stage" and args.operator_source is not None:
+            stage_operator_docs(args.operator_source, root, args.source_revision)
         files = inventory(root, {RECEIPT})
         release = check_parts(root, context)
         expected = {"schema_version": 1, "production_qualified": False, "ci_job": "windows",

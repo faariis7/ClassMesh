@@ -40,10 +40,7 @@ function Assert-InstallerReleaseIdentity {
 function Assert-StablePackageSignature {
     param([string]$Path)
     if ($Channel -cne 'stable') { return }
-    if (-not $IsWindows) { throw 'Stable release requires native Windows Authenticode validation' }
-    Assert-StableAuthenticodePins $PackageSignerSha256 $TimestampSignerSha256
-    $signature = Get-AuthenticodeSignature -LiteralPath $Path
-    Assert-StableAuthenticodeEvidence $signature $PackageSignerSha256 $TimestampSignerSha256 ([IO.Path]::GetFileName($Path))
+    Assert-StableAuthenticodeFile $Path $PackageSignerSha256 $TimestampSignerSha256
 }
 
 function Read-InstallerSignedManifest {
@@ -141,7 +138,10 @@ if ($operation -ceq 'verify') {
     $release = Read-InstallerSignedManifest $root
     Test-InstallerReleaseFiles $root $release
     if ($InstalledRole) {
-        Test-InstalledRolePayload (Read-MvpJson (Join-Path $root 'release-installers.json')) $InstalledRole
+        $verifyImage = if ($Channel -ceq 'stable') {
+            { param($InstalledPath) Assert-StablePackageSignature $InstalledPath }
+        }
+        Test-InstalledRolePayload (Read-MvpJson (Join-Path $root 'release-installers.json')) $InstalledRole $verifyImage
     }
 } else {
     if ($Channel -ceq 'stable') {

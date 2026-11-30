@@ -17,11 +17,6 @@ $mvp = (New-Item -ItemType Directory -Path (Join-Path $out 'mvp')).FullName
 foreach ($name in @('classmesh-windows-mvp-x64.zip','classmesh-windows-mvp-x64.zip.sha256','release-candidate.json')) {
     Copy-Item -LiteralPath (Join-Path $MvpDir $name) -Destination $mvp
 }
-$docs = (New-Item -ItemType Directory -Path (Join-Path $out 'docs')).FullName
-foreach ($name in @('WINDOWS_M5_INSTALLER.md','WINDOWS_RUNTIME_PLAN.md','WINDOWS_FINAL_RELEASE_QUALIFICATION.md',
-    'M3_INSTALLED_PRESENTATION_QUALIFICATION.md','M4_RUNTIME_RECOVERY_QUALIFICATION.md')) {
-    Copy-Item -LiteralPath (Join-Path "$repo/docs" $name) -Destination $docs
-}
 
 # Release tool only. Use the pinned upstream executable archive rather than a remote install script.
 $toolVersion = '0.5.10'
@@ -63,7 +58,7 @@ $null = Get-MvpCiContext $repo
 $check = Join-Path $PSScriptRoot 'windows_release_kit.py'
 $inputs = @('--directory', $out, '--source-revision', $context.source_revision,
     '--ci-run-id', $context.ci_run_id, '--ci-run-attempt', $context.ci_run_attempt)
-python -B $check stage @inputs
+python -B $check stage @inputs --operator-source $repo
 if ($LASTEXITCODE -ne 0) { throw 'Consolidated package provenance failed' }
 $receiptSha256 = (Get-FileHash -LiteralPath (Join-Path $out 'kit-receipt.json')).Hash.ToLowerInvariant()
 python -B $check verify @inputs --expected-receipt-sha256 $receiptSha256
