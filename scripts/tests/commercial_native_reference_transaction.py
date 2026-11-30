@@ -6,22 +6,36 @@ import re
 import subprocess
 import uuid
 
-from commercial_native_reference_registry import require, run
+from commercial_native_reference_registry import require
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROBE = ROOT / "commercial-native-reference-transaction.ps1"
 
-def tx(vm, mode, scope):
-    script = PROBE.read_text(encoding="utf-8")
+class UnknownGuestOutcome(RuntimeError):
+    """Guest operation may be active; do not issue automatic cleanup."""
+
+def invoke(vm, mode, scope):
+    if (not re.fullmatch(r"[0-9A-Fa-f]{8}", vm)
+            or mode not in ("Absent", "Create", "Read", "Abort", "Race", "ReadWinner", "Stale", "ProbeDenied", "Remove")
+            or not re.fullmatch(r"ClassMesh-commercial-reference-lab-[0-9a-f]{32}", scope)):
+        raise ValueError("invalid disposable guest invocation")
+    is_transaction = mode in ("Abort", "Race", "ReadWinner", "Stale")
+    path = PROBE if is_transaction else ROOT / "commercial-native-reference-registry.ps1"
+    script = path.read_text(encoding="utf-8")
     source = "& {\n" + script + "\n} -Mode '" + mode + "' -Scope '" + scope + "'"
     encoded = base64.b64encode(source.encode("utf-16-le")).decode("ascii")
     if len(encoded) > 29000:
         raise RuntimeError("encoded probe exceeds safe command size")
-    result = subprocess.run(
-        ["vmpal", "exec", vm, "--timeout", "40s", "--admin",
-         "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-        text=True, capture_output=True, timeout=60,
-    )
+    args = ["vmpal", "exec", vm, "--timeout", "40s"]
+    if mode != "ProbeDenied":
+        args.append("--admin")
+    args += ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    try:
+        result = subprocess.run(args, text=True, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired as error:
+        raise UnknownGuestOutcome(f"{mode}: host timeout; guest outcome unknown") from error
+    if result.returncode in (124, 125) or result.returncode < 0:
+        raise UnknownGuestOutcome(f"{mode}: guest outcome unavailable ({result.returncode})")
     if result.returncode:
         raise RuntimeError(f"{mode}: {result.returncode}: {result.stderr} {result.stdout}")
     return result.stdout
@@ -42,26 +56,38 @@ def main():
     PROBE.read_text(encoding="utf-8")
     scope = "ClassMesh-commercial-reference-lab-" + uuid.uuid4().hex
     print(f"LAB_SCOPE={scope}", flush=True)
-    require(run(args.vm, "Absent", scope, True), "ABSENT")
+    exercise(args.vm, scope, invoke)
+    print("NATIVE_TRANSACTION_LAB_PASS", flush=True)
+
+def exercise(vm, scope, guest):
+    require(guest(vm, "Absent", scope), "ABSENT")
+    cleanup_safe = True
     try:
-        require(run(args.vm, "Create", scope, True), "CREATED")
-        require(run(args.vm, "Read", scope, True), "EXACT_RECORD_REOPEN")
-        require(tx(args.vm, "Abort", scope), "TRANSACTION_ABORTED")
-        require(run(args.vm, "Read", scope, True), "EXACT_RECORD_REOPEN")
-        raced = tx(args.vm, "Race", scope)
+        require(guest(vm, "Create", scope), "CREATED")
+        require(guest(vm, "Read", scope), "EXACT_RECORD_REOPEN")
+        require(guest(vm, "Abort", scope), "TRANSACTION_ABORTED")
+        require(guest(vm, "Read", scope), "EXACT_RECORD_REOPEN")
+        raced = guest(vm, "Race", scope)
         require(raced, "EXACTLY_ONE_WRITER_COMMITTED")
         committed = winner(raced)
         print(committed, flush=True)
         for mode in ("ReadWinner", "Stale", "ReadWinner"):
-            output = tx(args.vm, mode, scope)
+            output = guest(vm, mode, scope)
             require(output, "STALE_WRITER_REJECTED" if mode == "Stale" else "EXACT_WINNER_REOPEN")
             if winner(output) != committed:
                 raise RuntimeError("winner changed after independent readback")
-        require(run(args.vm, "ProbeDenied", scope, False), "UNELEVATED_READ_WRITE_DENIED")
+        require(guest(vm, "ProbeDenied", scope), "UNELEVATED_READ_WRITE_DENIED")
+    except UnknownGuestOutcome:
+        cleanup_safe = False
+        print(f"CLEANUP_REQUIRED_AFTER_GUEST_QUIESCED={scope}", flush=True)
+        raise
     finally:
-        require(run(args.vm, "Remove", scope, True), "REMOVED")
-        require(run(args.vm, "Absent", scope, True), "ABSENT")
-    print("NATIVE_TRANSACTION_LAB_PASS", flush=True)
-
+        if cleanup_safe:
+            try:
+                require(guest(vm, "Remove", scope), "REMOVED")
+                require(guest(vm, "Absent", scope), "ABSENT")
+            except Exception:
+                print(f"CLEANUP_NOT_CONFIRMED={scope}", flush=True)
+                raise
 if __name__ == "__main__":
     main()

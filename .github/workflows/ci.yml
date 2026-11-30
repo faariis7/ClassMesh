@@ -68,6 +68,9 @@ jobs:
       - name: Test CI timing report helper
         run: python -B -m unittest discover -s scripts/tests -p test_ci_timing_report.py
 
+      - name: Test synthetic commercial transaction host driver
+        run: python -B -m unittest discover -s scripts/tests -p test_commercial_native_reference_transaction.py
+
       # Compile only: no lab scope, no registry writes, no elevation.
       - name: Compile synthetic commercial transaction probe
         shell: powershell
