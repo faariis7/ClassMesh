@@ -6,6 +6,7 @@ pub mod classroom_audit_intent_encoding;
 pub mod classroom_candidate_invariants;
 pub mod classroom_policy_change_stage;
 pub mod classroom_policy_preview;
+pub mod commercial_grant;
 pub mod group_media;
 pub mod group_media_coordinator;
 pub mod persistence;
