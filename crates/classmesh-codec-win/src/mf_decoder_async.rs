@@ -129,6 +129,15 @@ impl AsyncEvents {
 
     fn poll(
         &mut self,
+        next: impl FnMut() -> Result<IMFMediaEvent>,
+        output: impl FnMut() -> Result<DecoderOutput>,
+    ) -> Result<AsyncDecoderPoll<DecodedGpuFrame>> {
+        self.poll_with_clock(Instant::now, next, output)
+    }
+
+    fn poll_with_clock(
+        &mut self,
+        mut now: impl FnMut() -> Instant,
         mut next: impl FnMut() -> Result<IMFMediaEvent>,
         mut output: impl FnMut() -> Result<DecoderOutput>,
     ) -> Result<AsyncDecoderPoll<DecodedGpuFrame>> {
@@ -143,7 +152,7 @@ impl AsyncEvents {
                     return Err(classmesh_decoder_error("async H.264 decoder retired"));
                 }
                 Phase::Drained => return Ok(AsyncDecoderPoll::Drained),
-                Phase::Draining(deadline) if Instant::now() >= deadline => {
+                Phase::Draining(deadline) if now() >= deadline => {
                     return Err(classmesh_decoder_error(
                         "incomplete async H.264 drain: no DrainComplete before the deadline",
                     ));
@@ -584,13 +593,19 @@ mod tests {
         let _platform = MfPlatform::startup().unwrap();
         let queue = unsafe { MFCreateEventQueue() }.unwrap();
         let mut state = AsyncEvents::new(7);
-        state.phase = Phase::Draining(Instant::now() + DRAIN_TIMEOUT);
+        // The native queue tests ordering. Its fixture clock must not depend
+        // on Windows runner scheduling while creating or queuing the events.
+        let deadline = Instant::now();
+        let before_deadline = deadline - Duration::from_millis(1);
+        let now = || before_deadline;
+        state.phase = Phase::Draining(deadline);
         queue_event(&queue, METransformNeedInput, Some(7), HRESULT(0));
         queue_event(&queue, METransformHaveOutput, None, HRESULT(0));
         let mut outputs = 0;
         assert!(matches!(
             state
-                .poll(
+                .poll_with_clock(
+                    now,
                     || next(&queue),
                     || {
                         outputs += 1;
@@ -604,14 +619,22 @@ mod tests {
         assert_eq!(outputs, 1);
         assert!(state.submit(1, true, |_, _| unreachable!()).is_err());
         queue_event(&queue, METransformDrainComplete, Some(0), HRESULT(0));
-        assert!(state.poll(|| next(&queue), || unreachable!()).is_err());
+        assert!(
+            state
+                .poll_with_clock(now, || next(&queue), || unreachable!())
+                .is_err()
+        );
         queue_event(&queue, METransformDrainComplete, Some(7), HRESULT(0));
         assert!(matches!(
-            state.poll(|| next(&queue), || unreachable!()).unwrap(),
+            state
+                .poll_with_clock(now, || next(&queue), || unreachable!())
+                .unwrap(),
             AsyncDecoderPoll::Drained
         ));
         assert!(matches!(
-            state.poll(|| unreachable!(), || unreachable!()).unwrap(),
+            state
+                .poll_with_clock(now, || unreachable!(), || unreachable!())
+                .unwrap(),
             AsyncDecoderPoll::Drained
         ));
         assert_eq!(state.events.drain_complete, 1);
@@ -735,10 +758,11 @@ mod tests {
         );
         assert!(state.submit(2, true, |_, _| unreachable!()).is_err());
         let mut drain = AsyncEvents::new(0);
-        drain.phase = Phase::Draining(Instant::now());
+        let deadline = Instant::now();
+        drain.phase = Phase::Draining(deadline);
         assert!(
             drain
-                .poll(|| unreachable!(), || unreachable!())
+                .poll_with_clock(|| deadline, || unreachable!(), || unreachable!())
                 .unwrap_err()
                 .message()
                 .contains("incomplete async H.264 drain")
