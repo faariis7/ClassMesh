@@ -144,6 +144,29 @@ def require_sbom_profile(doc, project):
         raise ValueError(f"Missing or invalid SBOM root dependency node for {project}")
 
 
+    # The pinned cargo-cyclonedx producer emits a flat, complete dependency
+    # graph. Require every reference to resolve uniquely before staging a receipt.
+    component_refs = {component["bom-ref"]}
+    for entry in components:
+        ref = entry.get("bom-ref") if isinstance(entry, dict) else None
+        if not isinstance(ref, str) or not ref or ref in component_refs:
+            raise ValueError(f"Invalid or duplicate SBOM component reference for {project}")
+        component_refs.add(ref)
+    node_refs = set()
+    for node in dependencies:
+        ref = node.get("ref") if isinstance(node, dict) else None
+        if not isinstance(ref, str) or ref not in component_refs or ref in node_refs:
+            raise ValueError(f"Invalid or duplicate SBOM dependency node for {project}")
+        node_refs.add(ref)
+        edges = node.get("dependsOn", [])
+        if (not isinstance(edges, list)
+                or any(not isinstance(edge, str) or edge not in component_refs for edge in edges)
+                or len(edges) != len(set(edges))):
+            raise ValueError(f"Invalid or duplicate SBOM dependency edge for {project}")
+    if node_refs != component_refs:
+        raise ValueError(f"Missing SBOM dependency node for {project}")
+
+
 def check_parts(root, context):
     installers = root / "installers"
     mvp = root / "mvp"
