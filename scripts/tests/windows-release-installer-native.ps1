@@ -301,28 +301,32 @@ foreach ($mode in 'default', 'check-live') {
         $command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
         $shell = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $action = New-ScheduledTaskAction -Execute $shell -Argument "-NoProfile -NonInteractive -EncodedCommand $command" -WorkingDirectory $scratch
-        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::FromMinutes(1))
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::FromMinutes(1)) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+        $trigger = New-ScheduledTaskTrigger -Once -At ([DateTime]::Now.AddSeconds(8))
         $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
         # The hosted job's session rejects alternate credentials through
         # CreateProcessWithLogonW. Use Task Scheduler's batch logon.
         $registration = @{
-            TaskName = "$name-teacher-probe"; Action = $action; Settings = $settings; RunLevel = 'Limited'
+            TaskName = "$name-teacher-probe"; Action = $action; Settings = $settings; RunLevel = 'Limited'; Trigger = $trigger
             User = $credential.UserName; Password = $credential.GetNetworkCredential().Password
         }
         try { $task = Register-ScheduledTask @registration }
         finally { $registration.Remove('Password') }
         $baseline = Get-ScheduledTaskInfo -InputObject $task
-        Start-ScheduledTask -InputObject $task
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         do {
             Start-Sleep -Milliseconds 250
             $result = Get-ScheduledTaskInfo -InputObject $task
             $state = (Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath).State
             if ($result.LastRunTime -ne $baseline.LastRunTime -and $state -eq 'Ready') { break }
-        } while ($deadline.Elapsed.TotalSeconds -lt 30)
+        } while ($deadline.Elapsed.TotalSeconds -lt 45)
         $output = if ([IO.File]::Exists($report)) { [IO.File]::ReadAllText($report) } else { '' }
         if ($result.LastRunTime -eq $baseline.LastRunTime -or $state -ne 'Ready' -or
             $result.LastTaskResult -ne 0 -or $output -notmatch 'ordinary_teacher_token_verified=true') {
+            $taskName = $task.TaskPath + $task.TaskName
+            Get-WinEvent -FilterHashtable @{
+                LogName = 'Microsoft-Windows-TaskScheduler/Operational'; Data = $taskName
+            } -ErrorAction SilentlyContinue | Select-Object -First 10 Id, Message | Out-Host
             throw "Ordinary Teacher task failed. State $state result $($result.LastTaskResult). $output"
         }
         if ($Executable -and ($output -notmatch 'ordinary_teacher_mode=default exit=3' -or
