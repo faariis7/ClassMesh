@@ -238,3 +238,42 @@ pub fn prepare_test_device_proof_json(
         expires_at,
     })
 }
+
+/// Check an actual raw fixed-width ES256 signature after synthetic preparation.
+/// The SEC1 public point must match the independently retained RFC 7638 JWK
+/// thumbprint; ring validates the point and signature. This does not prove
+/// key custody, non-exportability, provider identity, or server authorization.
+pub fn verify_test_device_proof_signature<'a>(
+    intent: TestProofIntent<'_>,
+    response: TestProofChallenge<'a>,
+    trusted_now: u64,
+    public_point: &[u8],
+    signature: &[u8],
+) -> Result<PreparedTestProof<'a>, InvalidProofIntent> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ring::{
+        digest::{SHA256, digest},
+        signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey},
+    };
+    let prepared = prepare_test_device_proof(intent, response, trusted_now)?;
+    if public_point.len() != 65 || public_point[0] != 4 || signature.len() != 64 {
+        return Err(InvalidProofIntent);
+    }
+    let identity = match intent {
+        TestProofIntent::Enrollment { identity, .. }
+        | TestProofIntent::Registered { identity, .. } => identity,
+    };
+    let x = URL_SAFE_NO_PAD.encode(&public_point[1..33]);
+    let y = URL_SAFE_NO_PAD.encode(&public_point[33..65]);
+    // RFC 7638 required EC members in lexicographic order. Coordinates are
+    // canonical base64url only, so neither can introduce JSON syntax.
+    let jwk = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+    let thumbprint = URL_SAFE_NO_PAD.encode(digest(&SHA256, jwk.as_bytes()).as_ref());
+    if thumbprint != identity.thumbprint {
+        return Err(InvalidProofIntent);
+    }
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, public_point)
+        .verify(prepared.payload(), signature)
+        .map_err(|_| InvalidProofIntent)?;
+    Ok(prepared)
+}
