@@ -251,8 +251,16 @@ function Test-OrdinaryTeacherStartup {
     $password = ConvertTo-SecureString ('Aa1!' + [Convert]::ToBase64String(
         [Security.Cryptography.RandomNumberGenerator]::GetBytes(32))) -AsPlainText -Force
     $user = $null
+    $task = $null
+    $scratch = $null
     try {
         $user = New-LocalUser -Name $name -Password $password -Description 'ClassMesh hosted Teacher startup fixture'
+        $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:ProgramData "$name-teacher-probe")).FullName
+        $report = Join-Path $scratch 'probe.log'
+        $acl = Get-Acl -LiteralPath $scratch
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $user.SID, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        Set-Acl -LiteralPath $scratch -AclObject $acl
         $probe = @'
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -263,7 +271,7 @@ try {
 } finally { $identity.Dispose() }
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $image = '__EXE__'
-[Console]::WriteLine("ordinary_teacher_token_verified=true session=$session administrator_token=false")
+Write-Output "ordinary_teacher_token_verified=true session=$session administrator_token=false"
 if (-not $image) { return }
 foreach ($mode in 'default', 'check-live') {
     $info = [Diagnostics.ProcessStartInfo]::new($image)
@@ -280,8 +288,8 @@ foreach ($mode in 'default', 'check-live') {
         if ($app.ExitCode -ne 3 -or $diagnostic -notmatch 'installed Teacher policy unavailable') {
             throw "Unexpected ordinary Teacher $mode result. Exit $($app.ExitCode). $diagnostic"
         }
-        [Console]::WriteLine("ordinary_teacher_mode=$mode exit=3 session=$session administrator_token=false")
-        [Console]::WriteLine($diagnostic.Trim())
+        Write-Output "ordinary_teacher_mode=$mode exit=3 session=$session administrator_token=false"
+        Write-Output $diagnostic.Trim()
     } finally {
         if (-not $app.HasExited) { $app.Kill(); $null = $app.WaitForExit(5000) }
         $app.Dispose()
@@ -289,53 +297,64 @@ foreach ($mode in 'default', 'check-live') {
 }
 '@
         $probe = $probe.Replace('__SID__', $user.SID.Value).Replace('__EXE__', $Executable.Replace("'", "''"))
+        $probe = "& { $probe$([Environment]::NewLine)} *> '$($report.Replace("'", "''"))'"
         $command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
-        $stdout = Join-Path $LogDir 'teacher-ordinary.stdout.log'
-        $stderr = Join-Path $LogDir 'teacher-ordinary.stderr.log'
-        $info = [Diagnostics.ProcessStartInfo]::new(
-            (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'))
-        $info.Arguments = "-NoProfile -NonInteractive -EncodedCommand $command"
-        $info.UserName = $name
-        $info.Domain = $env:COMPUTERNAME
-        $info.Password = $password
-        $info.WorkingDirectory = $env:windir
-        $info.UseShellExecute = $false
-        # Credentialed process creation needs valid handles for all redirected
-        # streams, including stdin even though this probe never reads it.
-        $info.RedirectStandardInput = $true
-        $info.RedirectStandardOutput = $true
-        $info.RedirectStandardError = $true
-        $process = [Diagnostics.Process]::Start($info)
-        try {
-            $process.StandardInput.Close()
-            $outputTask = $process.StandardOutput.ReadToEndAsync()
-            $errorTask = $process.StandardError.ReadToEndAsync()
-            if (-not $process.WaitForExit(30000)) { throw 'Ordinary Teacher probe did not exit' }
-            $output = $outputTask.GetAwaiter().GetResult()
-            $diagnostic = $errorTask.GetAwaiter().GetResult()
-            [IO.File]::WriteAllText($stdout, $output)
-            [IO.File]::WriteAllText($stderr, $diagnostic)
-            if ($process.ExitCode -ne 0 -or $output -notmatch 'ordinary_teacher_token_verified=true') {
-                throw "Ordinary Teacher probe failed. Exit $($process.ExitCode). $diagnostic"
-            }
-            if ($Executable -and ($output -notmatch 'ordinary_teacher_mode=default exit=3' -or
-                $output -notmatch 'ordinary_teacher_mode=check-live exit=3')) {
-                throw 'Ordinary Teacher startup diagnostics were incomplete'
-            }
-            Write-Host $output.Trim()
-        } finally {
-            if (-not $process.HasExited) {
-                $process.Kill($true)
-                if (-not $process.WaitForExit(5000)) { throw 'Owned ordinary Teacher probe did not exit' }
-            }
-            $process.Dispose()
+        $shell = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $action = New-ScheduledTaskAction -Execute $shell -Argument "-NoProfile -NonInteractive -EncodedCommand $command" -WorkingDirectory $scratch
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::FromMinutes(1))
+        $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
+        # The hosted job's session rejects alternate credentials through
+        # CreateProcessWithLogonW. Use Task Scheduler's batch logon.
+        $registration = @{
+            TaskName = "$name-teacher-probe"; Action = $action; Settings = $settings; RunLevel = 'Limited'
+            User = $credential.UserName; Password = $credential.GetNetworkCredential().Password
         }
+        try { $task = Register-ScheduledTask @registration }
+        finally { $registration.Remove('Password') }
+        $baseline = Get-ScheduledTaskInfo -InputObject $task
+        Start-ScheduledTask -InputObject $task
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 250
+            $result = Get-ScheduledTaskInfo -InputObject $task
+            $state = (Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath).State
+            if ($result.LastRunTime -ne $baseline.LastRunTime -and $state -eq 'Ready') { break }
+        } while ($deadline.Elapsed.TotalSeconds -lt 30)
+        $output = if ([IO.File]::Exists($report)) { [IO.File]::ReadAllText($report) } else { '' }
+        if ($result.LastRunTime -eq $baseline.LastRunTime -or $state -ne 'Ready' -or
+            $result.LastTaskResult -ne 0 -or $output -notmatch 'ordinary_teacher_token_verified=true') {
+            throw "Ordinary Teacher task failed. State $state result $($result.LastTaskResult). $output"
+        }
+        if ($Executable -and ($output -notmatch 'ordinary_teacher_mode=default exit=3' -or
+            $output -notmatch 'ordinary_teacher_mode=check-live exit=3')) {
+            throw 'Ordinary Teacher startup diagnostics were incomplete'
+        }
+        Write-Host $output.Trim()
     } finally {
+        if ($null -ne $task) {
+            Stop-ScheduledTask -InputObject $task
+            Unregister-ScheduledTask -InputObject $task -Confirm:$false
+            if (Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction SilentlyContinue) {
+                throw 'Owned Teacher task survived cleanup'
+            }
+        }
+        if ($null -ne $scratch) {
+            if ([IO.File]::Exists($report)) {
+                Copy-Item -LiteralPath $report -Destination (Join-Path $LogDir 'teacher-ordinary.log')
+                [IO.File]::Delete($report)
+            }
+            [IO.Directory]::Delete($scratch, $false)
+        }
         $password.Dispose()
         if ($null -ne $user) {
+            $profile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$($user.SID.Value)'"
+            if ($null -ne $profile) { Remove-CimInstance -InputObject $profile }
             Remove-LocalUser -SID $user.SID
-            if (Get-LocalUser -SID $user.SID -ErrorAction SilentlyContinue) { throw 'Owned Teacher account survived cleanup' }
-            Write-Host 'ordinary_teacher_account_cleanup=verified'
+            if ((Get-LocalUser -SID $user.SID -ErrorAction SilentlyContinue) -or
+                (Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$($user.SID.Value)'")) {
+                throw 'Owned Teacher account or profile survived cleanup'
+            }
+            Write-Host 'ordinary_teacher_account_and_task_cleanup=verified'
         }
     }
 }
