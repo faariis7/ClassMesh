@@ -12,6 +12,7 @@ getrandom = "0.4"
 sframe = "=2.0.0"
 zeroize = "1.8"
 ring = "0.17"
+base64 = "=0.23.1"
 
 [lints]
 workspace = true
