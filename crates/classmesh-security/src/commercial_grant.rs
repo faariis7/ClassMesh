@@ -37,6 +37,7 @@ pub struct VerifiedTestGrant {
     sequence: u64,
     term_revision: u64,
     issued_at: u64,
+    grant_id: String,
 }
 impl VerifiedTestGrant {
     pub fn status(&self) -> GrantStatus {
@@ -50,6 +51,9 @@ impl VerifiedTestGrant {
     }
     pub fn issued_at(&self) -> u64 {
         self.issued_at
+    }
+    pub(crate) fn grant_id(&self) -> &str {
+        &self.grant_id
     }
 }
 #[derive(Deserialize)]
@@ -246,5 +250,6 @@ pub fn verify_test_grant(
         sequence: c.seq,
         term_revision: c.term_revision,
         issued_at: c.iat,
+        grant_id: c.jti,
     })
 }
