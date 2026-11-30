@@ -12,6 +12,7 @@ The isolated M5 candidate is stacked on Draft [#779](https://github.com/faariis7
 - [x] Implement signed channel manifest, package hashes, managed sequence floor and HTTPS discovery.
 - [x] Cover presentation status freshness and bounded retirement with focused tests.
 - [x] Record baseline native Windows lifecycle and MSI hashes for stacked [#780](https://github.com/faariis7/ClassMesh/pull/780).
+- [ ] Measure ordinary-user Teacher startup and window responsiveness on an interactive disposable Windows x64 desktop.
 - [ ] Record disposable Windows interruption/reboot, approved lab Authenticode and protected activation evidence in [#688](https://github.com/faariis7/ClassMesh/issues/688).
 - [ ] Obtain independent commercial signing, toolchain and deployment approval before a stable release.
 

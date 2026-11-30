@@ -2,7 +2,7 @@
 
 Use the same-run kit for installed Teacher and Student file verification. Start protected registration only after independent image and enrollment review and current authorization. Record hosted, VM and physical outcomes with the exact executable hashes. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
 
-The disposable hosted MSI fixture checks that a stopped and disabled ClassMeshService prevents Student fresh install, repair, upgrade and uninstall. The Teacher probe checks fail-closed diagnostics with an ordinary token before the hosted desktop smoke. Use the guarded procedure to qualify protected enrollment and the exact Worker command route.
+The disposable hosted MSI fixture checks that a stopped and disabled ClassMeshService prevents Student fresh install, repair, upgrade and uninstall. The Teacher probe records the actual hosted token and fail-closed diagnostics. The separate Windows x64 desktop still needs ordinary-account startup and UI evidence. Use the guarded procedure to qualify protected enrollment and the exact Worker command route.
 
 ## Protected Teacher startup on Windows
 

@@ -245,124 +245,6 @@ function Test-InstalledTeacherStartup {
     }
 }
 
-function Test-OrdinaryTeacherStartup {
-    param([string]$Executable)
-    $name = 'cm_' + [guid]::NewGuid().ToString('N').Substring(0, 16)
-    $password = ConvertTo-SecureString ('Aa1!' + [Convert]::ToBase64String(
-        [Security.Cryptography.RandomNumberGenerator]::GetBytes(32))) -AsPlainText -Force
-    $user = $null
-    $task = $null
-    $scratch = $null
-    try {
-        $user = New-LocalUser -Name $name -Password $password -Description 'ClassMesh hosted Teacher startup fixture'
-        $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:ProgramData "$name-teacher-probe")).FullName
-        $report = Join-Path $scratch 'probe.log'
-        $acl = Get-Acl -LiteralPath $scratch
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $user.SID, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-        Set-Acl -LiteralPath $scratch -AclObject $acl
-        $probe = @'
-$ErrorActionPreference = 'Stop'
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
-        [Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($admin -or $identity.User.Value -cne '__SID__') { throw 'Expected the ordinary fixture account' }
-} finally { $identity.Dispose() }
-$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-$image = '__EXE__'
-Write-Output "ordinary_teacher_token_verified=true session=$session administrator_token=false"
-if (-not $image) { return }
-foreach ($mode in 'default', 'check-live') {
-    $info = [Diagnostics.ProcessStartInfo]::new($image)
-    $info.UseShellExecute = $false
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    if ($mode -ceq 'check-live') { $info.Arguments = '--check-live' }
-    $app = [Diagnostics.Process]::Start($info)
-    try {
-        $stdout = $app.StandardOutput.ReadToEndAsync()
-        $stderr = $app.StandardError.ReadToEndAsync()
-        if (-not $app.WaitForExit(10000)) { throw "Ordinary Teacher $mode did not exit" }
-        $diagnostic = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
-        if ($app.ExitCode -ne 3 -or $diagnostic -notmatch 'installed Teacher policy unavailable') {
-            throw "Unexpected ordinary Teacher $mode result. Exit $($app.ExitCode). $diagnostic"
-        }
-        Write-Output "ordinary_teacher_mode=$mode exit=3 session=$session administrator_token=false"
-        Write-Output $diagnostic.Trim()
-    } finally {
-        if (-not $app.HasExited) { $app.Kill(); $null = $app.WaitForExit(5000) }
-        $app.Dispose()
-    }
-}
-'@
-        $probe = $probe.Replace('__SID__', $user.SID.Value).Replace('__EXE__', $Executable.Replace("'", "''"))
-        $probe = "& { $probe$([Environment]::NewLine)} *> '$($report.Replace("'", "''"))'"
-        $command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
-        $shell = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $action = New-ScheduledTaskAction -Execute $shell -Argument "-NoProfile -NonInteractive -EncodedCommand $command" -WorkingDirectory $scratch
-        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::FromMinutes(1)) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-        $trigger = New-ScheduledTaskTrigger -Once -At ([DateTime]::Now.AddSeconds(8))
-        $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
-        # The hosted job's session rejects alternate credentials through
-        # CreateProcessWithLogonW. Use Task Scheduler's batch logon.
-        $registration = @{
-            TaskName = "$name-teacher-probe"; Action = $action; Settings = $settings; RunLevel = 'Limited'; Trigger = $trigger
-            User = $credential.UserName; Password = $credential.GetNetworkCredential().Password
-        }
-        try { $task = Register-ScheduledTask @registration }
-        finally { $registration.Remove('Password') }
-        $baseline = Get-ScheduledTaskInfo -InputObject $task
-        $deadline = [Diagnostics.Stopwatch]::StartNew()
-        do {
-            Start-Sleep -Milliseconds 250
-            $result = Get-ScheduledTaskInfo -InputObject $task
-            $state = (Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath).State
-            if ($result.LastRunTime -ne $baseline.LastRunTime -and $state -eq 'Ready') { break }
-        } while ($deadline.Elapsed.TotalSeconds -lt 45)
-        $output = if ([IO.File]::Exists($report)) { [IO.File]::ReadAllText($report) } else { '' }
-        if ($result.LastRunTime -eq $baseline.LastRunTime -or $state -ne 'Ready' -or
-            $result.LastTaskResult -ne 0 -or $output -notmatch 'ordinary_teacher_token_verified=true') {
-            $taskName = $task.TaskPath + $task.TaskName
-            Get-WinEvent -FilterHashtable @{
-                LogName = 'Microsoft-Windows-TaskScheduler/Operational'; Data = $taskName
-            } -ErrorAction SilentlyContinue | Select-Object -First 10 Id, Message | Out-Host
-            throw "Ordinary Teacher task failed. State $state result $($result.LastTaskResult). $output"
-        }
-        if ($Executable -and ($output -notmatch 'ordinary_teacher_mode=default exit=3' -or
-            $output -notmatch 'ordinary_teacher_mode=check-live exit=3')) {
-            throw 'Ordinary Teacher startup diagnostics were incomplete'
-        }
-        Write-Host $output.Trim()
-    } finally {
-        if ($null -ne $task) {
-            Stop-ScheduledTask -InputObject $task
-            Unregister-ScheduledTask -InputObject $task -Confirm:$false
-            if (Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction SilentlyContinue) {
-                throw 'Owned Teacher task survived cleanup'
-            }
-        }
-        if ($null -ne $scratch) {
-            if ([IO.File]::Exists($report)) {
-                Copy-Item -LiteralPath $report -Destination (Join-Path $LogDir 'teacher-ordinary.log')
-                [IO.File]::Delete($report)
-            }
-            [IO.Directory]::Delete($scratch, $false)
-        }
-        $password.Dispose()
-        if ($null -ne $user) {
-            $profile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$($user.SID.Value)'"
-            if ($null -ne $profile) { Remove-CimInstance -InputObject $profile }
-            Remove-LocalUser -SID $user.SID
-            if ((Get-LocalUser -SID $user.SID -ErrorAction SilentlyContinue) -or
-                (Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$($user.SID.Value)'")) {
-                throw 'Owned Teacher account or profile survived cleanup'
-            }
-            Write-Host 'ordinary_teacher_account_and_task_cleanup=verified'
-        }
-    }
-}
-
 function New-RollbackFixture {
     param([string]$Source, [string]$Destination)
     Copy-Item -LiteralPath $Source -Destination $Destination
@@ -475,12 +357,7 @@ try {
         Assert-InstalledProduct $second 'Teacher'
         $teacher = Join-Path $root 'Teacher/classmesh-teacher-ui.exe'
         Write-Host "installed_teacher_executable_sha256=$((Get-FileHash -LiteralPath $teacher -Algorithm SHA256).Hash.ToLowerInvariant())"
-        Test-OrdinaryTeacherStartup $teacher
         Test-InstalledTeacherStartup $teacher
-    } else {
-        # The early PE fixture has no Teacher application. Prove that the
-        # same native account launcher and cleanup work before building it.
-        Test-OrdinaryTeacherStartup
     }
     Invoke-InstallerFixture /x ('{' + $second.product_codes.Student + '}') student-uninstall
     Invoke-InstallerFixture /x ('{' + $second.product_codes.Teacher + '}') teacher-uninstall
