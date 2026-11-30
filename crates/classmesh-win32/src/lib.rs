@@ -1,5 +1,7 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 pub mod clipboard_bounds;
+#[cfg(windows)]
+pub mod commercial_dpapi;
 pub mod sensitive_pipe_name;
 pub mod telemetry_pipe_name;
 pub use sensitive_pipe_name::{
