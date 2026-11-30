@@ -74,6 +74,37 @@ class KitReceiptTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "SBOM"):
                 kit.require_sbom_profile(invalid, "classmesh-teacher")
 
+    def test_sbom_graph_rejects_unresolved_or_duplicate_references(self):
+        valid = {
+            "bomFormat": "CycloneDX", "specVersion": "1.6",
+            "metadata": {
+                "component": {"name": "classmesh-service", "bom-ref": "root"},
+                "properties": [{"name": "cdx:rustc:sbom:target:triple",
+                                "value": "x86_64-pc-windows-msvc"}],
+            },
+            "components": [{"name": "dep", "bom-ref": "dep"}],
+            "dependencies": [{"ref": "root", "dependsOn": ["dep"]},
+                             {"ref": "dep", "dependsOn": []}],
+        }
+        kit.require_sbom_profile(valid, "classmesh-service")
+        mutations = {
+            "dangling edge": lambda d: d["dependencies"][0]["dependsOn"].append("absent"),
+            "duplicate component": lambda d: d["components"].append(d["components"][0]),
+            "root reused as component": lambda d: d["components"].append({"bom-ref": "root"}),
+            "unknown node": lambda d: d["dependencies"].append({"ref": "absent"}),
+            "duplicate node": lambda d: d["dependencies"].append(d["dependencies"][1]),
+            "missing node": lambda d: d["dependencies"].pop(),
+            "invalid edge type": lambda d: d["dependencies"][0]["dependsOn"].append({}),
+            "invalid node type": lambda d: d["dependencies"].append(None),
+            "duplicate edge": lambda d: d["dependencies"][0]["dependsOn"].append("dep"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                broken = json.loads(json.dumps(valid))
+                mutate(broken)
+                with self.assertRaisesRegex(ValueError, "SBOM"):
+                    kit.require_sbom_profile(broken, "classmesh-service")
+
     def test_only_the_expected_payload_provenance_matches(self):
         roles = {
             "TeacherExe": {"path": "classmesh-teacher-ui.exe", "sha256": "a"},
