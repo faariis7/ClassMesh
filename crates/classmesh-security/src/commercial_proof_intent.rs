@@ -160,3 +160,81 @@ pub fn prepare_test_device_proof<'a>(
         expires_at: response.expires_at,
     })
 }
+
+const MAX_RECEIPT_BYTES: usize = 8192;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnrollmentReceipt {
+    challenge_id: String,
+    payload: String,
+    expires_at: u64,
+    thumbprint: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisteredReceipt {
+    challenge_id: String,
+    payload: String,
+    expires_at: u64,
+}
+
+/// Owned exact original inner payload from a bounded, strictly decoded
+/// synthetic outer receipt. This is not a signature or proof of server trust.
+pub struct PreparedTestProofOwned {
+    challenge_id: String,
+    payload: String,
+    expires_at: u64,
+}
+impl PreparedTestProofOwned {
+    pub fn challenge_id(&self) -> &str {
+        &self.challenge_id
+    }
+    pub fn payload(&self) -> &[u8] {
+        self.payload.as_bytes()
+    }
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+/// Decode an exact online synthetic response shape (no unknown, duplicate,
+/// missing or nullable fields); then apply the same intent binding. HTTP
+/// status, server authentication, trusted time, and key custody are external.
+pub fn prepare_test_device_proof_json(
+    intent: TestProofIntent<'_>,
+    raw: &[u8],
+    trusted_now: u64,
+) -> Result<PreparedTestProofOwned, InvalidProofIntent> {
+    if raw.len() > MAX_RECEIPT_BYTES {
+        return Err(InvalidProofIntent);
+    }
+    let (challenge_id, payload, expires_at, thumbprint) = match intent {
+        TestProofIntent::Enrollment { .. } => {
+            let r: EnrollmentReceipt =
+                serde_json::from_slice(raw).map_err(|_| InvalidProofIntent)?;
+            (r.challenge_id, r.payload, r.expires_at, Some(r.thumbprint))
+        }
+        TestProofIntent::Registered { .. } => {
+            let r: RegisteredReceipt =
+                serde_json::from_slice(raw).map_err(|_| InvalidProofIntent)?;
+            (r.challenge_id, r.payload, r.expires_at, None)
+        }
+    };
+    prepare_test_device_proof(
+        intent,
+        TestProofChallenge {
+            challenge_id: &challenge_id,
+            payload: &payload,
+            expires_at,
+            enrollment_thumbprint: thumbprint.as_deref(),
+        },
+        trusted_now,
+    )?;
+    Ok(PreparedTestProofOwned {
+        challenge_id,
+        payload,
+        expires_at,
+    })
+}

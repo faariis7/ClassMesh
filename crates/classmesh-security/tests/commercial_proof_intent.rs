@@ -304,3 +304,63 @@ fn accepts_only_canonical_local_identity_nonce_and_term_floor() {
     };
     assert!(prepare_test_device_proof(i, response(&teacher.to_string(), None), NOW).is_ok());
 }
+
+#[test]
+fn json_receipt_rejects_duplicate_unknown_missing_and_wrong_fields() {
+    use classmesh_security::commercial_proof_intent::prepare_test_device_proof_json;
+    let thumbprint = URL_SAFE_NO_PAD.encode([1u8; 32]);
+    let nonce = URL_SAFE_NO_PAD.encode([2u8; 32]);
+    let p = initial(&thumbprint, &nonce).to_string();
+    let valid =
+        json!({"challengeId":CHALLENGE,"payload":p,"expiresAt":NOW+300,"thumbprint":thumbprint})
+            .to_string();
+    let prepared =
+        prepare_test_device_proof_json(enrollment(&thumbprint), valid.as_bytes(), NOW).unwrap();
+    assert_eq!(prepared.payload(), p.as_bytes());
+    assert_eq!(prepared.challenge_id(), CHALLENGE);
+    assert_eq!(prepared.expires_at(), NOW + 300);
+    for field in [
+        r#""unknown":true"#,
+        r#""challengeId":"11111111-1111-4111-8111-111111111111""#,
+        r#""challenge\u0049d":"11111111-1111-4111-8111-111111111111""#,
+        r#""thumbprint":null"#,
+    ] {
+        let duplicate = format!("{{{field},{}", &valid[1..]);
+        assert!(
+            prepare_test_device_proof_json(enrollment(&thumbprint), duplicate.as_bytes(), NOW)
+                .is_err()
+        );
+    }
+    let registered_payload = registered(&thumbprint, &nonce).to_string();
+    let registered_json =
+        json!({"challengeId":CHALLENGE,"payload":registered_payload,"expiresAt":NOW+300})
+            .to_string();
+    assert!(
+        prepare_test_device_proof_json(renewal(&thumbprint), registered_json.as_bytes(), NOW)
+            .is_ok()
+    );
+    let with_thumb=json!({"challengeId":CHALLENGE,"payload":registered_payload,"expiresAt":NOW+300,"thumbprint":null}).to_string();
+    assert!(
+        prepare_test_device_proof_json(renewal(&thumbprint), with_thumb.as_bytes(), NOW).is_err()
+    );
+    assert!(
+        prepare_test_device_proof_json(enrollment(&thumbprint), registered_json.as_bytes(), NOW)
+            .is_err()
+    );
+    let missing = json!({"challengeId":CHALLENGE,"expiresAt":NOW+300}).to_string();
+    assert!(prepare_test_device_proof_json(renewal(&thumbprint), missing.as_bytes(), NOW).is_err());
+    let wrong =
+        json!({"challengeId":CHALLENGE,"payload":registered_payload,"expiresAt":"1800000300"})
+            .to_string();
+    assert!(prepare_test_device_proof_json(renewal(&thumbprint), wrong.as_bytes(), NOW).is_err());
+    let bad_number = registered_json.replace("1800000300", "1800000300.0");
+    assert!(
+        prepare_test_device_proof_json(renewal(&thumbprint), bad_number.as_bytes(), NOW).is_err()
+    );
+    let oversized = format!("{}{}", registered_json, " ".repeat(8192));
+    assert!(
+        prepare_test_device_proof_json(renewal(&thumbprint), oversized.as_bytes(), NOW).is_err()
+    );
+    assert!(prepare_test_device_proof_json(renewal(&thumbprint), b"{}{}", NOW).is_err());
+    assert!(prepare_test_device_proof_json(renewal(&thumbprint), &[0xff], NOW).is_err());
+}
