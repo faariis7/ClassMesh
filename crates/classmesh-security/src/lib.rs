@@ -1,4 +1,22 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(feature = "experimental-commercial-synthetic"),
+    doc = r#"
+Default builds do not expose synthetic commercial APIs.
+```compile_fail
+use classmesh_security::commercial_time;
+```
+```compile_fail
+use classmesh_security::commercial_grant;
+```
+```compile_fail
+use classmesh_security::commercial_checkpoint;
+```
+```compile_fail
+use classmesh_security::commercial_protected_reference;
+```
+"#
+)]
 
 pub mod classroom_audit_batch_consistency;
 pub mod classroom_audit_chain_consistency;
@@ -6,6 +24,14 @@ pub mod classroom_audit_intent_encoding;
 pub mod classroom_candidate_invariants;
 pub mod classroom_policy_change_stage;
 pub mod classroom_policy_preview;
+#[cfg(feature = "experimental-commercial-synthetic")]
+pub mod commercial_checkpoint;
+#[cfg(feature = "experimental-commercial-synthetic")]
+pub mod commercial_grant;
+#[cfg(feature = "experimental-commercial-synthetic")]
+pub mod commercial_protected_reference;
+#[cfg(feature = "experimental-commercial-synthetic")]
+pub mod commercial_time;
 pub mod group_media;
 pub mod group_media_coordinator;
 pub mod persistence;

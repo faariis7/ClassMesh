@@ -1,0 +1,28 @@
+{
+  "environment": "testing",
+  "tickSource": "GetTickCount64",
+  "contextKind": "EPHEMERAL_PROCESS",
+  "publicKey": {
+    "crv": "P-256",
+    "kty": "EC",
+    "x": "Pbap1eGDk3dsfDL0DKz45L4Un02NyleposgR8wlwHA0",
+    "y": "GNDahA6m4bo7XaZOXWugwkSRU1-U4hilNwFBhxW4UqI"
+  },
+  "request": {
+    "environment": "testing",
+    "challenge": "034cbc28-9522-47dd-aab9-3ef2c0d769d3",
+    "deviceId": "windows-synthetic-device",
+    "bootId": "55534144-75b1-4100-9c6f-61b152aa2bdd",
+    "sentTickMs": 152531,
+    "receivedTickMs": 152546
+  },
+  "observation": {
+    "bootId": "55534144-75b1-4100-9c6f-61b152aa2bdd",
+    "tickMs": 153828
+  },
+  "segments": [
+    "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3QtdGltZS13aW5kb3dzLWxhYiIsInR5cCI6ImNsYXNzbWVzaC10ZXN0LXRpbWUtYW5jaG9yK2p3dCJ9",
+    "eyJlbnZpcm9ubWVudCI6InRlc3RpbmciLCJkZXZpY2VJZCI6IndpbmRvd3Mtc3ludGhldGljLWRldmljZSIsImNoYWxsZW5nZSI6IjAzNGNiYzI4LTk1MjItNDdkZC1hYWI5LTNlZjJjMGQ3NjlkMyIsInNlcnZlclRpbWUiOjE4MDAwMDAwMDB9",
+    "eO_VQSV0WwFKJ87WFLQCrmnL87-r1AcJIEYyDQy6aOf7uSLVpVpil49DZNGeCmT6V9_xMcrYHH1gVe3JRmZRNQ"
+  ]
+}

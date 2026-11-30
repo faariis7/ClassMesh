@@ -824,3 +824,5 @@ Encoder/runtime hardening still needs bounded async Media Foundation watchdogs, 
 4. Then implement **12D2c bounded Service delivery** with exact correlation/backpressure/cancel semantics; 12D3 ReceiveFile pull/recovery follows.
 5. **12C4b UI implementation is merged (#371, CI #1491 green)** but Session 1 exact-build Windows runtime/visual acceptance remains an open gate.
 6. Keep unrelated Phase 4/6F/7D/7H/8D/9F/10G/12B4b physical gates open; hosted CI must not close them.
+
+**Commercial integration first slice (2026-11-30, separate PR pending):** User approved Core integration. Testing-only Rust ES256 v2 grant consumer in classmesh-security, using independently supplied key and exact device scope/time; verifies shared public vectors and rejects signed malformed claims. Full local workspace fmt/Clippy/tests passed on Mac; Windows/Portable exact-head CI and independent security review remain required. No Service/Teacher gate, storage, production transport, credential changes, installer, release integration or native Windows qualification. See COMMERCIAL_GRANT_ADAPTER.md. Existing release worktrees and PRs untouched.

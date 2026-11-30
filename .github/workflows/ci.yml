@@ -38,6 +38,12 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+      - name: Test opt-in synthetic commercial integration
+        run: cargo test --locked -p classmesh-security -p classmesh-win32 --features experimental-commercial-synthetic
+
+      - name: Clippy opt-in synthetic commercial integration
+        run: cargo clippy --locked -p classmesh-security -p classmesh-win32 --all-targets --features experimental-commercial-synthetic -- -D warnings
+
       - name: Synthetic media lab
         run: cargo run --locked -p classmesh-lab --bin classmesh-lab
 
@@ -148,6 +154,12 @@ jobs:
       - name: Freeze Phase 10 native Windows unit-test executable
         shell: pwsh
         run: .\scripts\freeze-native-tests.ps1
+
+      - name: Test opt-in synthetic commercial integration
+        run: cargo test --locked -p classmesh-security -p classmesh-win32 --features experimental-commercial-synthetic
+
+      - name: Clippy opt-in synthetic commercial integration
+        run: cargo clippy --locked -p classmesh-security -p classmesh-win32 --all-targets --features experimental-commercial-synthetic -- -D warnings
 
       - name: Build media diagnostics
         run: cargo build --locked -p classmesh-worker --bin classmesh-media-probe --bin classmesh-media-receiver --bin classmesh-media-recovery-probe --release

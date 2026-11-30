@@ -1,5 +1,17 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(
+    all(windows, not(feature = "experimental-commercial-synthetic")),
+    doc = r#"
+Default builds do not expose synthetic DPAPI.
+```compile_fail
+use classmesh_win32::commercial_dpapi;
+```
+"#
+)]
+
 pub mod clipboard_bounds;
+#[cfg(all(windows, feature = "experimental-commercial-synthetic"))]
+pub mod commercial_dpapi;
 pub mod sensitive_pipe_name;
 pub mod telemetry_pipe_name;
 pub use sensitive_pipe_name::{

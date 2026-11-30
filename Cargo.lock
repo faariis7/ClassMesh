@@ -818,6 +818,7 @@ dependencies = [
 name = "classmesh-security"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "coset",
  "getrandom 0.4.3",
  "minicbor",

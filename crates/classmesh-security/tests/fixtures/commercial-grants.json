@@ -1,0 +1,138 @@
+{
+  "description": "Public synthetic JWS signature vectors, not credentials; private signing key discarded. Separated protected/payload/signature fields, assembled in-memory during tests.",
+  "environment": "testing",
+  "kid": "test-8615f223-9c53-4da7-97d1-4f3d45ffe72f",
+  "publicJwk": {
+    "key_ops": [
+      "verify"
+    ],
+    "ext": true,
+    "kty": "EC",
+    "x": "VrfD92MylpEKj5f9dr5nWv3AMCWFYN9r2QmzX6oZ824",
+    "y": "jekcc4tWcQcVJiC5ZpC_xsUiK3C02oJOxndI16Y_YQc",
+    "crv": "P-256"
+  },
+  "identity": {
+    "organizationId": "vector-org",
+    "licenseId": "vector-license",
+    "deviceId": "vector-device",
+    "role": "STUDENT",
+    "thumbprint": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  },
+  "time": 1800000000,
+  "artifacts": {
+    "initial": {
+      "claims": {
+        "organizationId": "vector-org",
+        "licenseId": "vector-license",
+        "deviceId": "vector-device",
+        "role": "STUDENT",
+        "thumbprint": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "grantId": "11111111-1111-4111-8111-111111111111",
+        "seatNumber": 1,
+        "planId": "vector-plan",
+        "planRevision": 1,
+        "features": [
+          "classroom.participate"
+        ],
+        "issuedAt": 1800000000,
+        "kind": "ANNUAL",
+        "validUntil": 1800086400,
+        "graceUntil": 1800172800,
+        "schemaVersion": 2,
+        "sequence": 0,
+        "termRevision": 0
+      },
+      "compactSegments": {
+        "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3QtODYxNWYyMjMtOWM1My00ZGE3LTk3ZDEtNGYzZDQ1ZmZlNzJmIiwidHlwIjoiY2xhc3NtZXNoLXRlc3QtbGVhc2UtdjIrand0In0",
+        "payload": "eyJpc3MiOiJ1cm46Y2xhc3NtZXNoOnRlc3Rpbmc6bGljZW5zaW5nIiwiYXVkIjoidXJuOmNsYXNzbWVzaDp0ZXN0aW5nOmRldmljZSIsInN1YiI6InZlY3Rvci1kZXZpY2UiLCJpYXQiOjE4MDAwMDAwMDAsIm5iZiI6MTgwMDAwMDAwMCwianRpIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwib3JnIjoidmVjdG9yLW9yZyIsImxpY2Vuc2UiOiJ2ZWN0b3ItbGljZW5zZSIsInJvbGUiOiJTVFVERU5UIiwiY25mIjp7ImprdCI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifSwic2VhdCI6MSwicGxhbiI6InZlY3Rvci1wbGFuIiwicmV2aXNpb24iOjEsImZlYXR1cmVzIjpbImNsYXNzcm9vbS5wYXJ0aWNpcGF0ZSJdLCJraW5kIjoiQU5OVUFMIiwidiI6Miwic2VxIjowLCJ0ZXJtX3JldmlzaW9uIjowLCJ2YWxpZF91bnRpbCI6MTgwMDA4NjQwMCwiZXhwIjoxODAwMTcyODAwfQ",
+        "signature": "qlAUk--zPoGYg1TWMkqscJa34YBiFRPeWeHAZFfi5eJDshPA1DsP5oKxjSx5C42CKPIxfgC0R-nVSwTCn4_mhw"
+      }
+    },
+    "renewed": {
+      "claims": {
+        "organizationId": "vector-org",
+        "licenseId": "vector-license",
+        "deviceId": "vector-device",
+        "role": "STUDENT",
+        "thumbprint": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "grantId": "22222222-2222-4222-8222-222222222222",
+        "seatNumber": 1,
+        "planId": "vector-plan",
+        "planRevision": 1,
+        "features": [
+          "classroom.participate"
+        ],
+        "issuedAt": 1800000100,
+        "kind": "ANNUAL",
+        "validUntil": 1800172800,
+        "graceUntil": 1800259200,
+        "schemaVersion": 2,
+        "sequence": 1,
+        "termRevision": 1
+      },
+      "compactSegments": {
+        "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3QtODYxNWYyMjMtOWM1My00ZGE3LTk3ZDEtNGYzZDQ1ZmZlNzJmIiwidHlwIjoiY2xhc3NtZXNoLXRlc3QtbGVhc2UtdjIrand0In0",
+        "payload": "eyJpc3MiOiJ1cm46Y2xhc3NtZXNoOnRlc3Rpbmc6bGljZW5zaW5nIiwiYXVkIjoidXJuOmNsYXNzbWVzaDp0ZXN0aW5nOmRldmljZSIsInN1YiI6InZlY3Rvci1kZXZpY2UiLCJpYXQiOjE4MDAwMDAxMDAsIm5iZiI6MTgwMDAwMDEwMCwianRpIjoiMjIyMjIyMjItMjIyMi00MjIyLTgyMjItMjIyMjIyMjIyMjIyIiwib3JnIjoidmVjdG9yLW9yZyIsImxpY2Vuc2UiOiJ2ZWN0b3ItbGljZW5zZSIsInJvbGUiOiJTVFVERU5UIiwiY25mIjp7ImprdCI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifSwic2VhdCI6MSwicGxhbiI6InZlY3Rvci1wbGFuIiwicmV2aXNpb24iOjEsImZlYXR1cmVzIjpbImNsYXNzcm9vbS5wYXJ0aWNpcGF0ZSJdLCJraW5kIjoiQU5OVUFMIiwidiI6Miwic2VxIjoxLCJ0ZXJtX3JldmlzaW9uIjoxLCJ2YWxpZF91bnRpbCI6MTgwMDE3MjgwMCwiZXhwIjoxODAwMjU5MjAwfQ",
+        "signature": "aWt-omzzPu9EHAGOo4SZs755FKBjj3ABj-fwY038_yJc1qSyGWPhcPTxvKThcPHA6dDcvfzwm9xv4SI1PoLBsQ"
+      }
+    },
+    "legacy": {
+      "claims": {
+        "organizationId": "vector-org",
+        "licenseId": "vector-license",
+        "deviceId": "vector-device",
+        "role": "STUDENT",
+        "thumbprint": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "grantId": "11111111-1111-4111-8111-111111111111",
+        "seatNumber": 1,
+        "planId": "vector-plan",
+        "planRevision": 1,
+        "features": [
+          "classroom.participate"
+        ],
+        "issuedAt": 1800000000,
+        "kind": "ANNUAL",
+        "validUntil": 1800086400,
+        "graceUntil": 1800172800
+      },
+      "compactSegments": {
+        "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3QtODYxNWYyMjMtOWM1My00ZGE3LTk3ZDEtNGYzZDQ1ZmZlNzJmIiwidHlwIjoiY2xhc3NtZXNoLXRlc3QtbGVhc2Urand0In0",
+        "payload": "eyJpc3MiOiJ1cm46Y2xhc3NtZXNoOnRlc3Rpbmc6bGljZW5zaW5nIiwiYXVkIjoidXJuOmNsYXNzbWVzaDp0ZXN0aW5nOmRldmljZSIsInN1YiI6InZlY3Rvci1kZXZpY2UiLCJpYXQiOjE4MDAwMDAwMDAsIm5iZiI6MTgwMDAwMDAwMCwianRpIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwib3JnIjoidmVjdG9yLW9yZyIsImxpY2Vuc2UiOiJ2ZWN0b3ItbGljZW5zZSIsInJvbGUiOiJTVFVERU5UIiwiY25mIjp7ImprdCI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifSwic2VhdCI6MSwicGxhbiI6InZlY3Rvci1wbGFuIiwicmV2aXNpb24iOjEsImZlYXR1cmVzIjpbImNsYXNzcm9vbS5wYXJ0aWNpcGF0ZSJdLCJraW5kIjoiQU5OVUFMIiwidmFsaWRfdW50aWwiOjE4MDAwODY0MDAsImV4cCI6MTgwMDE3MjgwMH0",
+        "signature": "40h0DPBBbm92CR9VT2aLoyDu26ubnyOYZFYqpk4tEBvTkTlV7fTAKcLFt43MsL0766_VOqJ2vaHGPYnJklLKxg"
+      }
+    },
+    "perpetual": {
+      "claims": {
+        "organizationId": "vector-org",
+        "licenseId": "vector-license",
+        "deviceId": "vector-device",
+        "role": "STUDENT",
+        "thumbprint": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "grantId": "33333333-3333-4333-8333-333333333333",
+        "seatNumber": 1,
+        "planId": "vector-plan",
+        "planRevision": 1,
+        "features": [
+          "classroom.participate"
+        ],
+        "issuedAt": 1800000000,
+        "kind": "PERPETUAL",
+        "schemaVersion": 2,
+        "sequence": 0,
+        "termRevision": 0,
+        "maintenanceUntil": 1800086400
+      },
+      "compactSegments": {
+        "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3QtODYxNWYyMjMtOWM1My00ZGE3LTk3ZDEtNGYzZDQ1ZmZlNzJmIiwidHlwIjoiY2xhc3NtZXNoLXRlc3QtcGVycGV0dWFsLXYyK2p3dCJ9",
+        "payload": "eyJpc3MiOiJ1cm46Y2xhc3NtZXNoOnRlc3Rpbmc6bGljZW5zaW5nIiwiYXVkIjoidXJuOmNsYXNzbWVzaDp0ZXN0aW5nOmRldmljZSIsInN1YiI6InZlY3Rvci1kZXZpY2UiLCJpYXQiOjE4MDAwMDAwMDAsIm5iZiI6MTgwMDAwMDAwMCwianRpIjoiMzMzMzMzMzMtMzMzMy00MzMzLTgzMzMtMzMzMzMzMzMzMzMzIiwib3JnIjoidmVjdG9yLW9yZyIsImxpY2Vuc2UiOiJ2ZWN0b3ItbGljZW5zZSIsInJvbGUiOiJTVFVERU5UIiwiY25mIjp7ImprdCI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifSwic2VhdCI6MSwicGxhbiI6InZlY3Rvci1wbGFuIiwicmV2aXNpb24iOjEsImZlYXR1cmVzIjpbImNsYXNzcm9vbS5wYXJ0aWNpcGF0ZSJdLCJraW5kIjoiUEVSUEVUVUFMIiwidiI6Miwic2VxIjowLCJ0ZXJtX3JldmlzaW9uIjowLCJtYWludGVuYW5jZV91bnRpbCI6MTgwMDA4NjQwMH0",
+        "signature": "NgnMvlaZ8IbpWtLMqaUsAxbpAuPmg2Y9hLSbAPJ9jLiwrQsQsElFuGxF4dPIYmggq86xYLxjbqXd88FISFgpWg"
+      }
+    }
+  },
+  "tamperedSegments": {
+    "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3QtODYxNWYyMjMtOWM1My00ZGE3LTk3ZDEtNGYzZDQ1ZmZlNzJmIiwidHlwIjoiY2xhc3NtZXNoLXRlc3QtbGVhc2UtdjIrand0In0",
+    "payload": "eyJpc3MiOiJ1cm46Y2xhc3NtZXNoOnRlc3Rpbmc6bGljZW5zaW5nIiwiYXVkIjoidXJuOmNsYXNzbWVzaDp0ZXN0aW5nOmRldmljZSIsInN1YiI6InZlY3Rvci1kZXZpY2UiLCJpYXQiOjE4MDAwMDAwMDAsIm5iZiI6MTgwMDAwMDAwMCwianRpIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwib3JnIjoidmVjdG9yLW9yZyIsImxpY2Vuc2UiOiJ2ZWN0b3ItbGljZW5zZSIsInJvbGUiOiJTVFVERU5UIiwiY25mIjp7ImprdCI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifSwic2VhdCI6MSwicGxhbiI6InZlY3Rvci1wbGFuIiwicmV2aXNpb24iOjEsImZlYXR1cmVzIjpbImNsYXNzcm9vbS5wYXJ0aWNpcGF0ZSJdLCJraW5kIjoiQU5OVUFMIiwidiI6Miwic2VxIjowLCJ0ZXJtX3JldmlzaW9uIjowLCJ2YWxpZF91bnRpbCI6MTgwMDA4NjQwMCwiZXhwIjoxODAwMTcyODAwfQ",
+    "signature": "q1AUk--zPoGYg1TWMkqscJa34YBiFRPeWeHAZFfi5eJDshPA1DsP5oKxjSx5C42CKPIxfgC0R-nVSwTCn4_mhw"
+  }
+}
