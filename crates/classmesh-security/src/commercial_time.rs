@@ -1,0 +1,158 @@
+//! Synthetic signed time, not an OS-authenticated boot or durable time source.
+use crate::commercial_grant::{decode, id, uuid};
+use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+
+const MAX_SAFE: u64 = 9_007_199_254_740_991;
+const MAX_ELAPSED: u64 = 37 * 86_400_000;
+
+#[derive(Clone, Copy)]
+pub struct TimeRequest<'a> {
+    pub device: &'a str,
+    pub challenge: &'a str,
+    pub boot: &'a str,
+    pub sent_ms: u64,
+    pub received_ms: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeCheckpoint {
+    device: String,
+    challenge: String,
+    boot: String,
+    anchor_ms: u64,
+    last_ms: u64,
+    anchor_floor: u64,
+    floor: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeUncertain;
+impl TimeCheckpoint {
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+    pub fn observe(&self, boot: &str, tick: u64) -> Result<Self, TimeUncertain> {
+        if boot != self.boot
+            || tick < self.last_ms
+            || tick > MAX_SAFE
+            || tick - self.anchor_ms > MAX_ELAPSED
+        {
+            return Err(TimeUncertain);
+        }
+        let floor = self
+            .anchor_floor
+            .checked_add((tick - self.anchor_ms) / 1000)
+            .filter(|n| *n <= MAX_SAFE)
+            .ok_or(TimeUncertain)?;
+        Ok(Self {
+            last_ms: tick,
+            floor,
+            ..self.clone()
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    alg: String,
+    kid: String,
+    typ: String,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Anchor {
+    environment: String,
+    device_id: String,
+    challenge: String,
+    server_time: u64,
+}
+/// Caller supplies independently pinned time key and exact request context.
+/// The prior checkpoint must be independently protected; None is only fresh
+/// synthetic enrollment, not recovery after storage loss.
+pub fn accept_test_time_anchor(
+    token: &str,
+    kid: &str,
+    key: &[u8],
+    request: TimeRequest<'_>,
+    previous: Option<&TimeCheckpoint>,
+) -> Result<TimeCheckpoint, TimeUncertain> {
+    let r = request;
+    if token.len() > 4096
+        || key.len() != 65
+        || key[0] != 4
+        || !kid.strip_prefix("test-time-").is_some_and(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        })
+        || !id(r.device)
+        || !uuid(r.challenge)
+        || !uuid(r.boot)
+        || r.received_ms > MAX_SAFE
+        || r.received_ms < r.sent_ms
+        || r.received_ms - r.sent_ms > 10000
+    {
+        return Err(TimeUncertain);
+    }
+    let mut parts = token.split('.');
+    let h = parts.next().ok_or(TimeUncertain)?;
+    let p = parts.next().ok_or(TimeUncertain)?;
+    let s = parts.next().ok_or(TimeUncertain)?;
+    if parts.next().is_some() {
+        return Err(TimeUncertain);
+    }
+    let header: Header = serde_json::from_slice(&decode(h).map_err(|_| TimeUncertain)?)
+        .map_err(|_| TimeUncertain)?;
+    if header.alg != "ES256" || header.kid != kid || header.typ != "classmesh-test-time-anchor+jwt"
+    {
+        return Err(TimeUncertain);
+    }
+    let raw = decode(p).map_err(|_| TimeUncertain)?;
+    let sig = decode(s).map_err(|_| TimeUncertain)?;
+    if sig.len() != 64 {
+        return Err(TimeUncertain);
+    }
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key)
+        .verify(&token.as_bytes()[..h.len() + 1 + p.len()], &sig)
+        .map_err(|_| TimeUncertain)?;
+    let a: Anchor = serde_json::from_slice(&raw).map_err(|_| TimeUncertain)?;
+    if a.environment != "testing"
+        || a.device_id != r.device
+        || a.challenge != r.challenge
+        || serde_json::to_vec(&a).map_err(|_| TimeUncertain)? != raw
+    {
+        return Err(TimeUncertain);
+    }
+    let floor = a
+        .server_time
+        .checked_add((r.received_ms - r.sent_ms).div_ceil(1000))
+        .filter(|n| *n <= MAX_SAFE)
+        .ok_or(TimeUncertain)?;
+    if let Some(old) = previous {
+        if old.device != r.device || old.challenge == r.challenge || a.server_time < old.floor {
+            return Err(TimeUncertain);
+        }
+        if old.boot == r.boot {
+            if r.sent_ms < old.last_ms {
+                return Err(TimeUncertain);
+            }
+            let projected = old
+                .anchor_floor
+                .checked_add((r.received_ms - old.anchor_ms) / 1000)
+                .filter(|n| *n <= MAX_SAFE)
+                .ok_or(TimeUncertain)?;
+            if floor < projected {
+                return Err(TimeUncertain);
+            }
+        }
+    }
+    Ok(TimeCheckpoint {
+        device: r.device.into(),
+        challenge: r.challenge.into(),
+        boot: r.boot.into(),
+        anchor_ms: r.received_ms,
+        last_ms: r.received_ms,
+        anchor_floor: floor,
+        floor,
+    })
+}

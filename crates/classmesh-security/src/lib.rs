@@ -8,6 +8,7 @@ pub mod classroom_policy_change_stage;
 pub mod classroom_policy_preview;
 pub mod commercial_checkpoint;
 pub mod commercial_grant;
+pub mod commercial_time;
 pub mod group_media;
 pub mod group_media_coordinator;
 pub mod persistence;

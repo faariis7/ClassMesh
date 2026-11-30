@@ -100,7 +100,7 @@ struct Claims {
     exp: Option<u64>,
     maintenance_until: Option<u64>,
 }
-fn decode(s: &str) -> Result<Vec<u8>, GrantError> {
+pub(crate) fn decode(s: &str) -> Result<Vec<u8>, GrantError> {
     if s.is_empty() {
         return Err(GrantError::Invalid);
     }
@@ -110,14 +110,14 @@ fn decode(s: &str) -> Result<Vec<u8>, GrantError> {
     }
     Ok(data)
 }
-fn id(s: &str) -> bool {
+pub(crate) fn id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.as_bytes()[0].is_ascii_lowercase()
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
-fn uuid(s: &str) -> bool {
+pub(crate) fn uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
         && b[14] == b'4'
