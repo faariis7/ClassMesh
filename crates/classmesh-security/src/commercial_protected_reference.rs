@@ -104,3 +104,27 @@ pub fn select_committed_blob<'a>(
     }
     Err(InvalidReference)
 }
+
+/// Model an enrolled reference compare-and-swap in a synthetic, exclusively
+/// borrowed memory cell. The caller must already have authenticated the old
+/// reference and authorized and durably staged the candidate. This is NOT a
+/// durable CAS, an enrollment path, or a proof of staging/authorization.
+/// A real backend must prevent a competing writer from replacing the
+/// committed stage and must resolve unknown commit outcomes by authenticated
+/// read-back, not by resetting state.
+pub fn advance_test_reference(
+    scope: &str,
+    retained: &mut Option<ProtectedReference>,
+    expected: &ProtectedReference,
+    staged: BlobSlot<'_>,
+) -> Result<ProtectedReference, InvalidReference> {
+    if retained.as_ref() != Some(expected)
+        || expected.scope != scope
+        || expected.generation.checked_add(1) != Some(staged.generation)
+    {
+        return Err(InvalidReference);
+    }
+    let candidate = ProtectedReference::for_candidate(scope, staged.generation, staged.bytes)?;
+    *retained = Some(candidate.clone());
+    Ok(candidate)
+}
