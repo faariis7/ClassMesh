@@ -68,6 +68,13 @@ jobs:
       - name: Test CI timing report helper
         run: python -B -m unittest discover -s scripts/tests -p test_ci_timing_report.py
 
+      # Compile only: no lab scope, no registry writes, no elevation.
+      - name: Compile synthetic commercial transaction probe
+        shell: powershell
+        run: |
+          $output = .\scripts\commercial-native-reference-transaction.ps1 -Mode CompileOnly
+          if ($output -cne 'COMMERCIAL_TRANSACTION_COMPILE_ONLY_OK') { throw 'Compile-only witness missing' }
+
       - name: Test Cargo native test artifact selection
         shell: pwsh
         run: .\scripts\tests\freeze_native_tests.ps1
