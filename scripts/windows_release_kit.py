@@ -28,11 +28,26 @@ OPERATOR_DOCS = frozenset({
     "tools/classmesh-lab/docs/MULTICAST_DELIVERY_DIAGNOSTIC.md",
 })
 LOCAL_MARKDOWN_LINK = re.compile(r"(?<=\]\()([.\w%/-]+)(#[^)\s]+)?(?=\))")
+FLAT_GUIDES = {
+    "qualification": (
+        "docs/decisions/0009-teacher-roster-trust.md",
+        "docs/PHASE6F_TWO_PC_QUALIFICATION.md", "docs/PHASE6F_TWO_PC_RESULTS.md",
+        "tools/classmesh-lab/WINDOWS_TEACHER_LIVE.md", "tools/classmesh-lab/WINDOWS_LAB_CA.md",
+    ),
+    "mvp": (
+        "docs/PHASE11_TEACHER_UI_SMOKE.md", "docs/PHASE11_TEACHER_UI_SMOKE_RESULTS.md",
+        "docs/PHASE13_SERVICE_WORKER_PREREQUISITES.md", "docs/WINDOWS_MVP_QUICKSTART.md",
+    ),
+}
 
 
-def stage_operator_docs(source, root, revision):
+def stage_release_guides(source, root, revision, layout):
     """Keep shipped guide links offline and pin repository-only destinations."""
-    for name in sorted(OPERATOR_DOCS):
+    if layout == "operator":
+        destinations = {name: name for name in sorted(OPERATOR_DOCS)}
+    else:
+        destinations = {name: posixpath.basename(name) for name in FLAT_GUIDES[layout]}
+    for name, destination in destinations.items():
         def resolve(match):
             relative = unquote(match[1])
             if relative.startswith("//"):
@@ -40,8 +55,10 @@ def stage_operator_docs(source, root, revision):
             target = posixpath.normpath(posixpath.join(posixpath.dirname(name), relative))
             if target.startswith(("../", "/")) or target == "..":
                 raise ValueError(f"Operator guide link leaves repository: {name}: {relative}")
-            if target in OPERATOR_DOCS:
-                return match[0]
+            if target in destinations:
+                output_folder = posixpath.dirname(destination) or "."
+                output_path = posixpath.relpath(destinations[target], output_folder)
+                return f"{quote(output_path)}{match[2] or ''}"
             path = source / target
             if not path.exists():
                 raise ValueError(f"Missing operator guide destination: {name}: {relative}")
@@ -49,7 +66,7 @@ def stage_operator_docs(source, root, revision):
             return f"https://github.com/faariis7/ClassMesh/{kind}/{revision}/{quote(target)}{match[2] or ''}"
 
         document = (source / name).read_text(encoding="utf-8-sig")
-        path = root / name
+        path = root / destination
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8", newline="\n") as stream:
             stream.write(LOCAL_MARKDOWN_LINK.sub(resolve, document))
@@ -248,27 +265,36 @@ def check_parts(root, context):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("stage", "verify"))
+    parser.add_argument("mode", choices=("stage", "verify", "stage-guides"))
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--source-revision", required=True)
-    parser.add_argument("--ci-run-id", required=True)
-    parser.add_argument("--ci-run-attempt", required=True)
+    parser.add_argument("--ci-run-id")
+    parser.add_argument("--ci-run-attempt")
     parser.add_argument("--expected-receipt-sha256")
     parser.add_argument("--operator-source", type=Path, help="stage operator guides from the exact source checkout")
+    parser.add_argument("--guide-layout", choices=tuple(FLAT_GUIDES))
     args = parser.parse_args()
     context = {field: getattr(args, field) for field in ("source_revision", "ci_run_id", "ci_run_attempt")}
-    if (not re.fullmatch(r"[0-9a-f]{40}", args.source_revision)
-            or any(not re.fullmatch(r"[1-9][0-9]{0,19}", context[field]) for field in ("ci_run_id", "ci_run_attempt"))):
-        parser.error("Expected the exact source revision, Actions run and attempt")
+    if not re.fullmatch(r"[0-9a-f]{40}", args.source_revision):
+        parser.error("Expected the exact source revision")
+    if args.mode == "stage-guides":
+        if args.operator_source is None or args.guide_layout is None:
+            parser.error("Guide staging requires the exact source checkout and a guide layout")
+    elif any(not re.fullmatch(r"[1-9][0-9]{0,19}", context[field] or "")
+             for field in ("ci_run_id", "ci_run_attempt")):
+        parser.error("Expected the exact Actions run and attempt")
     root = args.directory
     receipt = root / RECEIPT
     try:
         if root.is_symlink() or not root.is_dir():
             raise ValueError("Release kit must be a real directory")
+        if args.mode == "stage-guides":
+            stage_release_guides(args.operator_source, root, args.source_revision, args.guide_layout)
+            return
         if args.mode == "verify" and args.expected_receipt_sha256 != sha_file(receipt):
             raise ValueError("Release kit receipt differs from the trusted SHA-256 pin")
         if args.mode == "stage" and args.operator_source is not None:
-            stage_operator_docs(args.operator_source, root, args.source_revision)
+            stage_release_guides(args.operator_source, root, args.source_revision, "operator")
         files = inventory(root, {RECEIPT})
         release = check_parts(root, context)
         expected = {"schema_version": 1, "production_qualified": False, "ci_job": "windows",

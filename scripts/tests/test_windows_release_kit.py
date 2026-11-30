@@ -15,7 +15,7 @@ class KitReceiptTests(unittest.TestCase):
         revision = "a" * 40
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            kit.stage_operator_docs(source, root, revision)
+            kit.stage_release_guides(source, root, revision, "operator")
             index = (root / "docs/WINDOWS_OPERATOR_INDEX.md").read_text(encoding="utf-8")
             self.assertIn("](WINDOWS_M5_INSTALLER.md)", index)
             self.assertTrue((root / "tools/classmesh-lab/WINDOWS_TEACHER_LIVE.md").is_file())
@@ -23,6 +23,20 @@ class KitReceiptTests(unittest.TestCase):
             self.assertIn(
                 f"https://github.com/faariis7/ClassMesh/blob/{revision}/tools/classmesh-lab/src/bin/classmesh-multicast-probe.rs",
                 multicast)
+
+    def test_flattened_guides_resolve_in_their_own_archives(self):
+        source = Path(__file__).resolve().parents[2]
+        revision = "a" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            qualification = Path(temp) / "qualification"
+            mvp = Path(temp) / "mvp"
+            kit.stage_release_guides(source, qualification, revision, "qualification")
+            kit.stage_release_guides(source, mvp, revision, "mvp")
+            live = (qualification / "WINDOWS_TEACHER_LIVE.md").read_text(encoding="utf-8")
+            self.assertIn("](0009-teacher-roster-trust.md)", live)
+            self.assertIn(f"/blob/{revision}/docs/WINDOWS_RUNTIME_PLAN.md#protected-", live)
+            quickstart = (mvp / "WINDOWS_MVP_QUICKSTART.md").read_text(encoding="utf-8")
+            self.assertIn(f"/blob/{revision}/tools/classmesh-lab/WINDOWS_TEACHER_LIVE.md", quickstart)
 
     def test_inventory_rejects_changed_or_unindexed_file(self):
         with tempfile.TemporaryDirectory() as temp:
