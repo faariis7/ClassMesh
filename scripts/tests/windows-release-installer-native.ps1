@@ -263,6 +263,8 @@ try {
 } finally { $identity.Dispose() }
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $image = '__EXE__'
+[Console]::WriteLine("ordinary_teacher_token_verified=true session=$session administrator_token=false")
+if (-not $image) { return }
 foreach ($mode in 'default', 'check-live') {
     $info = [Diagnostics.ProcessStartInfo]::new($image)
     $info.UseShellExecute = $false
@@ -290,20 +292,35 @@ foreach ($mode in 'default', 'check-live') {
         $command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
         $stdout = Join-Path $LogDir 'teacher-ordinary.stdout.log'
         $stderr = Join-Path $LogDir 'teacher-ordinary.stderr.log'
-        $options = @{
-            FilePath = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            ArgumentList = "-NoProfile -NonInteractive -EncodedCommand $command"
-            Credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
-            WorkingDirectory = $env:windir
-            RedirectStandardOutput = $stdout; RedirectStandardError = $stderr; PassThru = $true
-        }
-        $process = Start-Process @options
+        $info = [Diagnostics.ProcessStartInfo]::new(
+            (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+        $info.Arguments = "-NoProfile -NonInteractive -EncodedCommand $command"
+        $info.UserName = $name
+        $info.Domain = $env:COMPUTERNAME
+        $info.Password = $password
+        $info.WorkingDirectory = $env:windir
+        $info.UseShellExecute = $false
+        # Credentialed process creation needs valid handles for all redirected
+        # streams, including stdin even though this probe never reads it.
+        $info.RedirectStandardInput = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
         try {
+            $process.StandardInput.Close()
+            $outputTask = $process.StandardOutput.ReadToEndAsync()
+            $errorTask = $process.StandardError.ReadToEndAsync()
             if (-not $process.WaitForExit(30000)) { throw 'Ordinary Teacher probe did not exit' }
-            $output = Get-Content -LiteralPath $stdout -Raw
-            if ($process.ExitCode -ne 0 -or $output -notmatch 'ordinary_teacher_mode=default exit=3' -or
-                $output -notmatch 'ordinary_teacher_mode=check-live exit=3') {
-                throw "Ordinary Teacher probe failed. Exit $($process.ExitCode). $(Get-Content -LiteralPath $stderr -Raw)"
+            $output = $outputTask.GetAwaiter().GetResult()
+            $diagnostic = $errorTask.GetAwaiter().GetResult()
+            [IO.File]::WriteAllText($stdout, $output)
+            [IO.File]::WriteAllText($stderr, $diagnostic)
+            if ($process.ExitCode -ne 0 -or $output -notmatch 'ordinary_teacher_token_verified=true') {
+                throw "Ordinary Teacher probe failed. Exit $($process.ExitCode). $diagnostic"
+            }
+            if ($Executable -and ($output -notmatch 'ordinary_teacher_mode=default exit=3' -or
+                $output -notmatch 'ordinary_teacher_mode=check-live exit=3')) {
+                throw 'Ordinary Teacher startup diagnostics were incomplete'
             }
             Write-Host $output.Trim()
         } finally {
@@ -437,6 +454,10 @@ try {
         Write-Host "installed_teacher_executable_sha256=$((Get-FileHash -LiteralPath $teacher -Algorithm SHA256).Hash.ToLowerInvariant())"
         Test-OrdinaryTeacherStartup $teacher
         Test-InstalledTeacherStartup $teacher
+    } else {
+        # The early PE fixture has no Teacher application. Prove that the
+        # same native account launcher and cleanup work before building it.
+        Test-OrdinaryTeacherStartup
     }
     Invoke-InstallerFixture /x ('{' + $second.product_codes.Student + '}') student-uninstall
     Invoke-InstallerFixture /x ('{' + $second.product_codes.Teacher + '}') teacher-uninstall
