@@ -128,3 +128,47 @@ pub fn advance_test_reference(
     *retained = Some(candidate.clone());
     Ok(candidate)
 }
+
+/// Fixed testing-only reference record, separate from the policy epoch format.
+pub const TEST_REFERENCE_RECORD_LEN: usize = 113;
+const TEST_REFERENCE_RECORD_MAGIC: &[u8; 8] = b"CMREF001";
+
+/// Canonical representation for a future independently authenticated backend.
+/// Encoding does not persist, authenticate or authorize the reference.
+pub fn encode_test_reference_record(
+    reference: &ProtectedReference,
+) -> [u8; TEST_REFERENCE_RECORD_LEN] {
+    let mut record = [0; TEST_REFERENCE_RECORD_LEN];
+    record[..8].copy_from_slice(TEST_REFERENCE_RECORD_MAGIC);
+    let scope = reference.scope.as_bytes();
+    record[8] = scope.len() as u8;
+    record[9..9 + scope.len()].copy_from_slice(scope);
+    record[73..81].copy_from_slice(&reference.generation.to_be_bytes());
+    record[81..].copy_from_slice(&reference.digest);
+    record
+}
+
+/// Parse an exact record only from an independently authenticated authority.
+/// A well-formed record is NOT proof of integrity, freshness or provenance.
+/// The expected scope must be supplied independently, not read from the record.
+pub fn decode_test_reference_record(
+    expected_scope: &str,
+    bytes: &[u8],
+) -> Result<ProtectedReference, InvalidReference> {
+    if bytes.len() != TEST_REFERENCE_RECORD_LEN
+        || !scope_valid(expected_scope)
+        || &bytes[..8] != TEST_REFERENCE_RECORD_MAGIC
+        || usize::from(bytes[8]) != expected_scope.len()
+    {
+        return Err(InvalidReference);
+    }
+    let scope_end = 9 + expected_scope.len();
+    if &bytes[9..scope_end] != expected_scope.as_bytes()
+        || bytes[scope_end..73].iter().any(|&byte| byte != 0)
+    {
+        return Err(InvalidReference);
+    }
+    let generation = u64::from_be_bytes(bytes[73..81].try_into().map_err(|_| InvalidReference)?);
+    let digest = bytes[81..].try_into().map_err(|_| InvalidReference)?;
+    ProtectedReference::from_authenticated_parts(expected_scope, generation, digest)
+}
