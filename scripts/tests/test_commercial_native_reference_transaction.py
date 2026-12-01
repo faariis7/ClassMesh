@@ -6,11 +6,13 @@ from commercial_native_reference_transaction import UnknownGuestOutcome, exercis
 
 SCOPE = "ClassMesh-commercial-reference-lab-" + "a" * 32
 VM = "DF60038E"
+FENCE = "ab" * 16
 EXPECTED = {
     "Absent": "ABSENT", "Create": "CREATED", "Read": "EXACT_RECORD_REOPEN",
-    "Abort": "TRANSACTION_ABORTED", "Race": "EXACTLY_ONE_WRITER_COMMITTED\nWINNER=A",
-    "ReadWinner": "EXACT_WINNER_REOPEN\nWINNER=A",
-    "Stale": "STALE_WRITER_REJECTED\nWINNER=A",
+    "Abort": "TRANSACTION_ABORTED", "ReadAborted": "ABORT_REFERENCE_AND_RESERVATION_UNCHANGED",
+    "Race": f"EXACTLY_ONE_WRITER_COMMITTED\nOVERLAPPING_RESERVATION_CONFLICT\nWINNER=A\nFENCE={FENCE}",
+    "ReadWinner": f"EXACT_WINNER_REOPEN\nWINNER=A\nFENCE={FENCE}",
+    "Stale": f"STALE_WRITER_REJECTED\nWINNER=A\nFENCE={FENCE}",
     "ProbeDenied": "UNELEVATED_READ_WRITE_DENIED", "Remove": "REMOVED",
 }
 
@@ -26,6 +28,23 @@ class TransactionDriverTest(unittest.TestCase):
             exercise(VM, SCOPE, guest)
         self.assertEqual(calls[-1], "Race")
         self.assertNotIn("Remove", calls)
+
+    def test_interrupted_guest_does_not_trigger_cleanup(self):
+        calls=[]
+        def guest(vm,mode,scope):
+            calls.append(mode)
+            if mode == "Race":
+                raise KeyboardInterrupt()
+            return EXPECTED[mode]
+        with self.assertRaises(KeyboardInterrupt):
+            exercise(VM,SCOPE,guest)
+        self.assertEqual(calls[-1],"Race")
+        self.assertNotIn("Remove",calls)
+
+    def test_invocation_classifies_interruption_as_unknown(self):
+        with patch("commercial_native_reference_transaction.subprocess.run",side_effect=KeyboardInterrupt):
+            with self.assertRaises(UnknownGuestOutcome):
+                invoke(VM,"Race",SCOPE)
 
     def test_known_failure_after_create_cleans_only_exact_scope(self):
         calls = []
@@ -63,6 +82,30 @@ class TransactionDriverTest(unittest.TestCase):
             command.return_value = subprocess.CompletedProcess([],0,"UNELEVATED_READ_WRITE_DENIED","")
             self.assertEqual(invoke(VM,"ProbeDenied",SCOPE),"UNELEVATED_READ_WRITE_DENIED")
             self.assertNotIn("--admin",command.call_args.args[0])
+
+    def test_race_without_overlap_witness_is_rejected(self):
+        def guest(vm,mode,scope):
+            if mode == "Race":
+                return EXPECTED[mode].replace("OVERLAPPING_RESERVATION_CONFLICT", "")
+            return EXPECTED[mode]
+        with self.assertRaises(RuntimeError):
+            exercise(VM,SCOPE,guest)
+
+    def test_changed_reservation_after_stale_is_rejected(self):
+        def guest(vm,mode,scope):
+            if mode == "Stale":
+                return EXPECTED[mode].replace(FENCE,"cd"*16)
+            return EXPECTED[mode]
+        with self.assertRaises(RuntimeError):
+            exercise(VM,SCOPE,guest)
+
+    def test_missing_abort_reservation_witness_is_rejected(self):
+        def guest(vm,mode,scope):
+            if mode == "ReadAborted":
+                return "EXACT_RECORD_REOPEN"
+            return EXPECTED[mode]
+        with self.assertRaises(RuntimeError):
+            exercise(VM,SCOPE,guest)
 
     def test_success_requires_same_winner_and_clean_absence(self):
         calls=[]

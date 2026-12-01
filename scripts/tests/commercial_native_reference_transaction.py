@@ -16,10 +16,10 @@ class UnknownGuestOutcome(RuntimeError):
 
 def invoke(vm, mode, scope):
     if (not re.fullmatch(r"[0-9A-Fa-f]{8}", vm)
-            or mode not in ("Absent", "Create", "Read", "Abort", "Race", "ReadWinner", "Stale", "ProbeDenied", "Remove")
+            or mode not in ("Absent", "Create", "Read", "Abort", "ReadAborted", "Race", "ReadWinner", "Stale", "ProbeDenied", "Remove")
             or not re.fullmatch(r"ClassMesh-commercial-reference-lab-[0-9a-f]{32}", scope)):
         raise ValueError("invalid disposable guest invocation")
-    is_transaction = mode in ("Abort", "Race", "ReadWinner", "Stale")
+    is_transaction = mode in ("Abort", "ReadAborted", "Race", "ReadWinner", "Stale")
     path = PROBE if is_transaction else ROOT / "commercial-native-reference-registry.ps1"
     script = path.read_text(encoding="utf-8")
     source = "& {\n" + script + "\n} -Mode '" + mode + "' -Scope '" + scope + "'"
@@ -32,8 +32,8 @@ def invoke(vm, mode, scope):
     args += ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     try:
         result = subprocess.run(args, text=True, capture_output=True, timeout=60)
-    except subprocess.TimeoutExpired as error:
-        raise UnknownGuestOutcome(f"{mode}: host timeout; guest outcome unknown") from error
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        raise UnknownGuestOutcome(f"{mode}: host timeout or interruption; guest outcome unknown") from error
     if result.returncode in (124, 125) or result.returncode < 0:
         raise UnknownGuestOutcome(f"{mode}: guest outcome unavailable ({result.returncode})")
     if result.returncode:
@@ -44,7 +44,10 @@ def winner(output):
     results = [line for line in output.splitlines() if line in ("WINNER=A", "WINNER=B")]
     if len(results) != 1:
         raise RuntimeError(f"expected exactly one winner: {output}")
-    return results[0]
+    fences = [line for line in output.splitlines() if re.fullmatch(r"FENCE=[0-9a-f]{32}", line)]
+    if len(fences) != 1:
+        raise RuntimeError("expected exactly one reservation witness")
+    return results[0], fences[0]
 
 def main():
     parser = argparse.ArgumentParser()
@@ -67,17 +70,19 @@ def exercise(vm, scope, guest):
         require(guest(vm, "Read", scope), "EXACT_RECORD_REOPEN")
         require(guest(vm, "Abort", scope), "TRANSACTION_ABORTED")
         require(guest(vm, "Read", scope), "EXACT_RECORD_REOPEN")
+        require(guest(vm, "ReadAborted", scope), "ABORT_REFERENCE_AND_RESERVATION_UNCHANGED")
         raced = guest(vm, "Race", scope)
         require(raced, "EXACTLY_ONE_WRITER_COMMITTED")
+        require(raced, "OVERLAPPING_RESERVATION_CONFLICT")
         committed = winner(raced)
-        print(committed, flush=True)
+        print(*committed, sep="\n", flush=True)
         for mode in ("ReadWinner", "Stale", "ReadWinner"):
             output = guest(vm, mode, scope)
             require(output, "STALE_WRITER_REJECTED" if mode == "Stale" else "EXACT_WINNER_REOPEN")
             if winner(output) != committed:
-                raise RuntimeError("winner changed after independent readback")
+                raise RuntimeError("winner or reservation changed after independent readback")
         require(guest(vm, "ProbeDenied", scope), "UNELEVATED_READ_WRITE_DENIED")
-    except UnknownGuestOutcome:
+    except (UnknownGuestOutcome, KeyboardInterrupt):
         cleanup_safe = False
         print(f"CLEANUP_REQUIRED_AFTER_GUEST_QUIESCED={scope}", flush=True)
         raise
