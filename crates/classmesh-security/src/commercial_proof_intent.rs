@@ -207,7 +207,16 @@ pub fn prepare_test_device_proof_json(
     raw: &[u8],
     trusted_now: u64,
 ) -> Result<PreparedTestProofOwned, InvalidProofIntent> {
-    if raw.len() > MAX_RECEIPT_BYTES {
+    // Derived Serde structs also accept positional arrays. Require an
+    // actual JSON object before decoding, while retaining duplicate-field
+    // rejection and normal JSON whitespace handling.
+    if raw.len() > MAX_RECEIPT_BYTES
+        || raw
+            .iter()
+            .copied()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            != Some(b'{')
+    {
         return Err(InvalidProofIntent);
     }
     let (challenge_id, payload, expires_at, thumbprint) = match intent {

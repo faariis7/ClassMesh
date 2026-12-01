@@ -364,3 +364,22 @@ fn json_receipt_rejects_duplicate_unknown_missing_and_wrong_fields() {
     assert!(prepare_test_device_proof_json(renewal(&thumbprint), b"{}{}", NOW).is_err());
     assert!(prepare_test_device_proof_json(renewal(&thumbprint), &[0xff], NOW).is_err());
 }
+
+#[test]
+fn json_receipt_requires_object_not_positional_array() {
+    use classmesh_security::commercial_proof_intent::prepare_test_device_proof_json;
+    let thumbprint = URL_SAFE_NO_PAD.encode([1u8; 32]);
+    let nonce = URL_SAFE_NO_PAD.encode([2u8; 32]);
+    let p = initial(&thumbprint, &nonce).to_string();
+    let array = json!([CHALLENGE, p, NOW + 300, thumbprint]).to_string();
+    assert!(
+        prepare_test_device_proof_json(enrollment(&thumbprint), array.as_bytes(), NOW).is_err()
+    );
+    let registered_payload = registered(&thumbprint, &nonce).to_string();
+    let array = json!([CHALLENGE, registered_payload, NOW + 300]).to_string();
+    assert!(prepare_test_device_proof_json(renewal(&thumbprint), array.as_bytes(), NOW).is_err());
+    let object = json!({"challengeId":CHALLENGE,"payload":registered_payload,"expiresAt":NOW+300})
+        .to_string();
+    let spaced = format!(" \t\r\n{object}");
+    assert!(prepare_test_device_proof_json(renewal(&thumbprint), spaced.as_bytes(), NOW).is_ok());
+}
