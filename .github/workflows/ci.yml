@@ -975,3 +975,91 @@ jobs:
           path: target/release/classmesh-transport-benchmark.exe
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 60 }}
+
+  teacher-dx12-lab:
+    name: Teacher DX12 offline lab (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/classmesh-dx12-target
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Test and lint explicitly enabled renderer
+        run: |
+          cargo test --locked -p classmesh-teacher --features experimental-teacher-dx12
+          if ($LASTEXITCODE -ne 0) { throw 'DX12 native tests failed' }
+          cargo clippy --locked -p classmesh-teacher --all-targets --features experimental-teacher-dx12 -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'DX12 native Clippy failed' }
+
+      - name: Check minimum Rust version on native MSVC
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'MSRV install failed' }
+          cargo +1.88.0 check --locked --target x86_64-pc-windows-msvc -p classmesh-teacher --tests --features experimental-teacher-dx12
+          if ($LASTEXITCODE -ne 0) { throw 'DX12 MSRV check failed' }
+
+      - name: Verify default build rejects experimental flag
+        shell: pwsh
+        run: |
+          cargo build --locked --target x86_64-pc-windows-msvc -p classmesh-teacher --bin classmesh-teacher-ui
+          if ($LASTEXITCODE -ne 0) { throw 'Default Teacher build failed' }
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/classmesh-teacher-ui.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--offline-dx12' -PassThru
+          try {
+            if (-not $p.WaitForExit(10000)) { throw 'Default build unexpectedly remained running' }
+            if ($p.ExitCode -ne 2) { throw "Expected denial exit 2, observed $($p.ExitCode)" }
+          } finally {
+            if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
+            $p.Dispose()
+          }
+
+      - name: Build isolated unsigned DX12 lab executable
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p classmesh-teacher --bin classmesh-teacher-ui --features experimental-teacher-dx12
+          if ($LASTEXITCODE -ne 0) { throw 'DX12 lab build failed' }
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/classmesh-teacher-ui.exe'
+          $out = Join-Path $env:RUNNER_TEMP 'classmesh-dx12-lab-output'
+          if (Test-Path -LiteralPath $out) { throw 'Lab artifact output already exists' }
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Copy-Item -LiteralPath $exe -Destination $out
+          $image = Get-Item -LiteralPath (Join-Path $out 'classmesh-teacher-ui.exe')
+          $hash = (Get-FileHash -LiteralPath $image.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $receipt = [ordered]@{
+            schema_version = 1
+            source_revision = (git rev-parse HEAD)
+            ci_run_id = $env:GITHUB_RUN_ID
+            ci_run_attempt = $env:GITHUB_RUN_ATTEMPT
+            ci_job = $env:GITHUB_JOB
+            target = 'x86_64-pc-windows-msvc'
+            feature = 'experimental-teacher-dx12'
+            command = '--offline-dx12'
+            executable = $image.Name
+            bytes = $image.Length
+            sha256 = $hash
+            cargo_lock_sha256 = (Get-FileHash -LiteralPath Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant()
+            production_qualified = $false
+            interactive_qualification = $false
+          }
+          $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'lab-receipt.json') -Encoding utf8
+          Copy-Item -LiteralPath docs/TEACHER_DX12_OFFLINE_LAB.md -Destination $out
+          Write-Host "dx12_lab_executable_sha256=$hash"
+          Write-Host "dx12_lab_receipt_sha256=$((Get-FileHash -LiteralPath (Join-Path $out 'lab-receipt.json') -Algorithm SHA256).Hash.ToLowerInvariant())"
+
+      - name: Upload isolated DX12 offline lab (not a release kit)
+        uses: actions/upload-artifact@v4
+        with:
+          name: classmesh-teacher-dx12-offline-lab-x64-unsigned
+          path: ${{ runner.temp }}/classmesh-dx12-lab-output/
+          if-no-files-found: error
+          retention-days: 7
