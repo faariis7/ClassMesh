@@ -980,9 +980,13 @@ jobs:
     name: Teacher DX12 offline lab (MSVC)
     runs-on: windows-latest
     timeout-minutes: 25
-    env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/classmesh-dx12-target
     steps:
+      - name: Initialize isolated lab target directory
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'classmesh-dx12-target'
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$target" -Encoding utf8
+
       - name: Checkout exact candidate
         uses: actions/checkout@v5
         with:
