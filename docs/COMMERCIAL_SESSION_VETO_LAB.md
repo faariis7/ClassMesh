@@ -1,0 +1,7 @@
+# Synthetic session eligibility composition (2026-11-30)
+
+Separate default-off pure model. Existing local authorization always has precedence. Only StartNew with a locally affirmative decision is additionally vetoed if commercial eligibility is unknown or ineligible. ContinueExisting and StopOrCleanup preserve the existing local decision, including local denial. No ongoing session, Service, Teacher, Student, installer, transport or production license wiring is changed.
+
+The intent must be classified from trusted runtime state, not client-supplied labels. EligibilityObservation is a synthetic value, not authenticated grant, trusted time, committed reference, current revocation or enrollment evidence. Production integration cannot accept a caller-constructed Eligible; enforce those separate gates, test start vs continuation against actual sessions and ensure cleanup stays available under the existing safety policy. No decision on grace or perpetual version policy is introduced here.
+
+RED PID 32443 (missing module); GREEN PID 32484: all 18 truth-table cases across 3 tests, 5 default compile-fail docs, scoped opt-in Clippy and fmt passed. Full Mac verification PID 32555 exit 0: 1171 default + 172 opt-in executions, workspace/opt-in Clippy and fmt passed. Independent source-only Codex review PID 33330 exit 0: no actionable defects, called out trusted classification and input provenance; actual default-off exposure separately verified by compile-fail test, not by reviewer. No native runtime evidence. Exact hosted CI required.
