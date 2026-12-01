@@ -70,9 +70,10 @@ class TransactionDriverTest(unittest.TestCase):
 
     def test_completed_process_with_uncertain_commit_requires_readback(self):
         with patch("commercial_native_reference_transaction.subprocess.run") as command:
-            command.return_value = subprocess.CompletedProcess([], 1, "NATIVE_COMMIT_STARTED\n", "flush failed")
-            with self.assertRaises(UnknownGuestOutcome):
-                invoke(VM, "Race", SCOPE)
+            for status in (0, 1):
+                command.return_value = subprocess.CompletedProcess([], status, "NATIVE_COMMIT_STARTED\n", "")
+                with self.subTest(status=status), self.assertRaises(UnknownGuestOutcome):
+                    invoke(VM, "Race", SCOPE)
 
     def test_driver_rejects_invalid_command_arguments_before_guest_execution(self):
         with patch("commercial_native_reference_transaction.subprocess.run") as command:
