@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Evaluation only: never selects a renderer for the authenticated live path.
+experimental-teacher-dx12 = ["eframe/wgpu", "dep:wgpu"]
+
 [dependencies]
 classmesh-control = { path = "../../crates/classmesh-control" }
 classmesh-core = { path = "../../crates/classmesh-core" }
@@ -28,6 +32,7 @@ classmesh-network = { path = "../../crates/classmesh-network" }
 ring = "0.17"
 classmesh-worker = { path = "../classmesh-worker" }
 eframe = { version = "=0.32.3", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+wgpu = { version = "=25.0.2", default-features = false, features = ["dx12"], optional = true }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
