@@ -59,6 +59,21 @@ class TransactionDriverTest(unittest.TestCase):
             exercise(VM,SCOPE,guest)
         self.assertEqual(calls[-2:],["Remove","Absent"])
 
+    def test_initial_create_refusal_does_not_delete_existing_scope(self):
+        calls = []
+        def guest(vm, mode, scope):
+            calls.append(mode)
+            return "REFUSED" if mode == "Create" else EXPECTED[mode]
+        with self.assertRaisesRegex(RuntimeError, "missing witness CREATED"):
+            exercise(VM, SCOPE, guest)
+        self.assertEqual(calls, ["Absent", "Create"])
+
+    def test_completed_process_with_uncertain_commit_requires_readback(self):
+        with patch("commercial_native_reference_transaction.subprocess.run") as command:
+            command.return_value = subprocess.CompletedProcess([], 1, "NATIVE_COMMIT_STARTED\n", "flush failed")
+            with self.assertRaises(UnknownGuestOutcome):
+                invoke(VM, "Race", SCOPE)
+
     def test_driver_rejects_invalid_command_arguments_before_guest_execution(self):
         with patch("commercial_native_reference_transaction.subprocess.run") as command:
             for vm,mode,scope in [("not-vm","Race",SCOPE),(VM,"OtherMode",SCOPE),(VM,"Race","unrelated"),(VM,"Race",SCOPE+"'")]:

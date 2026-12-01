@@ -67,8 +67,10 @@ def main():
 def exercise(vm, scope, guest, restart=None):
     require(guest(vm, "Absent", scope), "ABSENT")
     cleanup_safe = True
+    fixture_created = False
     try:
         require(guest(vm, "Create", scope), "CREATED")
+        fixture_created = True
         require(guest(vm, "Read", scope), "EXACT_RECORD_REOPEN")
         require(guest(vm, "Abort", scope), "TRANSACTION_ABORTED")
         require(guest(vm, "Read", scope), "EXACT_RECORD_REOPEN")
@@ -99,12 +101,14 @@ def exercise(vm, scope, guest, restart=None):
         print(f"CLEANUP_REQUIRED_AFTER_GUEST_QUIESCED={scope}", flush=True)
         raise
     finally:
-        if cleanup_safe:
+        if cleanup_safe and fixture_created:
             try:
                 require(guest(vm, "Remove", scope), "REMOVED")
                 require(guest(vm, "Absent", scope), "ABSENT")
             except (Exception, KeyboardInterrupt):
                 print(f"CLEANUP_NOT_CONFIRMED={scope}", flush=True)
                 raise
+        elif cleanup_safe:
+            print(f"REGISTRY_CLEANUP_REQUIRES_OWNERSHIP_CHECK={scope}", flush=True)
 if __name__ == "__main__":
     main()
