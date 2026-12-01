@@ -1,9 +1,15 @@
 # Disposable fixed-fixture native transaction probe; never a product adapter.
 param(
-    [Parameter(Mandatory)][ValidateSet('CompileOnly','Abort','Interrupt','ReadAborted','Race','ReadWinner','Stale')][string]$Mode,
-    [ValidatePattern('\AClassMesh-commercial-reference-lab-[0-9a-f]{32}\z')][string]$Scope
+    [Parameter(Mandatory)][ValidateSet('CompileOnly','Abort','Interrupt','ReadAborted','Race','ReadWinner','Stale',
+        'SeedCheckpoint','InterruptCheckpoint','AdvanceCheckpoint','ReadInitialCheckpoint','ReadCommittedCheckpoint')][string]$Mode,
+    [ValidatePattern('\AClassMesh-commercial-reference-lab-[0-9a-f]{32}\z')][string]$Scope,
+    [ValidatePattern('\A[0-9a-f]{64}(?::[0-9a-f]{64})?\z')][string]$Digests
 )
 $ErrorActionPreference = 'Stop'
+$digestCount = if ($Mode -eq 'SeedCheckpoint') { 1 }
+    elseif ($Mode -in @('InterruptCheckpoint','AdvanceCheckpoint')) { 2 } else { 0 }
+$actualDigestCount = if ($Digests) { ($Digests -split ':').Count } else { 0 }
+if ($actualDigestCount -ne $digestCount) { throw 'Wrong ciphertext digest count for lab operation' }
 if ($Mode -eq 'CompileOnly') {
     if ($PSBoundParameters.ContainsKey('Scope')) { throw 'CompileOnly takes no scope' }
 } else {
@@ -90,7 +96,9 @@ public static class CommercialReferenceTransactionLab {
         return key;
     }
     static Result Attempt(string scope, byte digest, bool abort, Action staged) {
-        byte[] old = Fixture(1, 90), next = Fixture(2, digest);
+        return Attempt(scope, Fixture(1, 90), Fixture(2, digest), abort, staged);
+    }
+    static Result Attempt(string scope, byte[] old, byte[] next, bool abort, Action staged) {
         using (RegistryKey root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
         using (RegistryKey key = Open(root, scope)) {
             using (SafeWaitHandle tx = CreateTransaction(IntPtr.Zero, IntPtr.Zero, 0, 0, 0, 10000, IntPtr.Zero)) {
@@ -143,16 +151,49 @@ public static class CommercialReferenceTransactionLab {
                 throw new InvalidOperationException("abort changed state");
         }
     }
+    static void ExitStaged() {
+        Console.WriteLine("INTERRUPTING_WITH_OPEN_TRANSACTION");
+        Console.Out.Flush();
+        Environment.Exit(97);
+    }
+    static byte[] Checkpoint(byte generation, string digest) {
+        byte[] record = Fixture(generation, 0);
+        for (int i = 0; i < 32; i++) record[81 + i] = Convert.ToByte(digest.Substring(i * 2, 2), 16);
+        return record;
+    }
+    public static void RunCheckpoint(string mode, string scope, string digests) {
+        if (mode == "ReadInitialCheckpoint" || mode == "ReadCommittedCheckpoint") {
+            byte generation = mode == "ReadInitialCheckpoint" ? (byte)1 : (byte)2;
+            using (RegistryKey root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (RegistryKey key = Open(root, scope)) {
+                byte[] actual = Read(key.Handle), fence = ReadFence(key.Handle);
+                if (!actual.Take(81).SequenceEqual(Fixture(generation, 0).Take(81)) || fence == null)
+                    throw new InvalidOperationException("unexpected checkpoint reference or reservation");
+                Console.WriteLine("CHECKPOINT_DIGEST=" + Hex(actual.Skip(81).ToArray()));
+                Console.WriteLine("FENCE=" + Hex(fence));
+            }
+            return;
+        }
+        bool seed = mode == "SeedCheckpoint";
+        if (!seed && mode != "AdvanceCheckpoint" && mode != "InterruptCheckpoint")
+            throw new InvalidOperationException("bad checkpoint mode");
+        string[] values = digests.Split(':');
+        byte[] before = seed ? Fixture(1, 90) : Checkpoint(1, values[0]);
+        byte[] after = seed ? Checkpoint(1, values[0]) : Checkpoint(2, values[1]);
+        Action staged = mode == "InterruptCheckpoint" ? (Action)ExitStaged : null;
+        if (Attempt(scope, before, after, false, staged) != Result.Committed || staged != null)
+            throw new InvalidOperationException("checkpoint commit did not complete as requested");
+        Console.WriteLine("CHECKED_CHECKPOINT_COMMIT");
+    }
+    static string Hex(byte[] bytes) {
+        return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+    }
     public static void Run(string mode, string scope) {
         if (mode == "Abort") {
             if (Attempt(scope, 65, true, null) != Result.Aborted) throw new InvalidOperationException("abort failed");
             Console.WriteLine("TRANSACTION_ABORTED");
         } else if (mode == "Interrupt") {
-            Attempt(scope, 65, false, () => {
-                Console.WriteLine("INTERRUPTING_WITH_OPEN_TRANSACTION");
-                Console.Out.Flush();
-                Environment.Exit(97);
-            });
+            Attempt(scope, 65, false, ExitStaged);
             throw new InvalidOperationException("writer did not exit during the transaction");
         } else if (mode == "ReadAborted") {
             ReadAborted(scope);
@@ -197,6 +238,8 @@ public static class CommercialReferenceTransactionLab {
 '@
 if ($Mode -eq 'CompileOnly') {
     'COMMERCIAL_TRANSACTION_COMPILE_ONLY_OK'
+} elseif ($Mode -like '*Checkpoint') {
+    [CommercialReferenceTransactionLab]::RunCheckpoint($Mode, $Scope, $Digests)
 } else {
     [CommercialReferenceTransactionLab]::Run($Mode, $Scope)
 }

@@ -1,6 +1,7 @@
 """VM1-only disposable native registry probe driver. No production namespace."""
 import argparse
 import base64
+import gzip
 import pathlib
 import re
 import subprocess
@@ -25,15 +26,30 @@ def run(vm, mode, scope, admin):
     return invoke_encoded(vm, mode, scope, PROBE, admin)
 
 
-def invoke_encoded(vm, mode, scope, probe, admin, expected_exit=0):
+def invoke_encoded(vm, mode, scope, probe, admin, expected_exit=0, digests=None):
     if (not re.fullmatch(r"[0-9A-Fa-f]{8}", vm)
             or not re.fullmatch(r"[A-Za-z]+", mode)
             or not re.fullmatch(r"ClassMesh-commercial-reference-lab-[0-9a-f]{32}", scope)):
         raise ValueError("invalid disposable guest invocation")
     script = probe.read_text(encoding="utf-8")
     source = "& {\n" + script + "\n} -Mode '" + mode + "' -Scope '" + scope + "'"
+    if digests is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}(?::[0-9a-f]{64})?", digests):
+            raise ValueError("invalid synthetic ciphertext digests")
+        source += f" -Digests '{digests}'"
     encoded = base64.b64encode(source.encode("utf-16-le")).decode("ascii")
     # Leave space for the executable and flags in a Windows command line.
+    if len(encoded) > 31000:
+        packed = base64.b64encode(gzip.compress(source.encode("utf-8"), mtime=0)).decode("ascii")
+        # Carry the same local probe without handing an elevated process a guest-writable script.
+        transport = (
+            f"$inputBytes = [Convert]::FromBase64String('{packed}')\n"
+            "$stream = [IO.MemoryStream]::new($inputBytes, $false)\n"
+            "$gzip = [IO.Compression.GZipStream]::new($stream, [IO.Compression.CompressionMode]::Decompress)\n"
+            "$reader = [IO.StreamReader]::new($gzip)\n"
+            "try { & ([ScriptBlock]::Create($reader.ReadToEnd())) } finally { $reader.Dispose() }"
+        )
+        encoded = base64.b64encode(transport.encode("utf-16-le")).decode("ascii")
     if len(encoded) > 31000:
         raise RuntimeError("encoded probe exceeds safe command size")
     args = ["vmpal", "exec", vm, "--timeout", "40s"]
