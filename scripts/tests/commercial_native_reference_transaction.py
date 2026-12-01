@@ -17,7 +17,10 @@ def invoke(vm, mode, scope):
     if mode not in transaction_modes + registry_modes:
         raise ValueError("invalid disposable guest invocation")
     path = PROBE if mode in transaction_modes else ROOT / "commercial-native-reference-registry.ps1"
-    output = invoke_encoded(vm, mode, scope, path, mode != "ProbeDenied", 97 if mode == "Interrupt" else 0)
+    output = invoke_encoded(
+        vm, mode, scope, path, mode != "ProbeDenied", 97 if mode == "Interrupt" else 0,
+        commit_witness="CHECKED_REG_FLUSH_AND_READBACK" if mode == "Race" else None,
+    )
     if mode == "Interrupt" and "INTERRUPTING_WITH_OPEN_TRANSACTION" not in output.splitlines():
         raise RuntimeError("interrupted writer witness missing")
     return output

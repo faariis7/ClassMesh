@@ -26,7 +26,7 @@ def run(vm, mode, scope, admin):
     return invoke_encoded(vm, mode, scope, PROBE, admin)
 
 
-def invoke_encoded(vm, mode, scope, probe, admin, expected_exit=0, digests=None):
+def invoke_encoded(vm, mode, scope, probe, admin, expected_exit=0, *, commit_witness=None, digests=None):
     if (not re.fullmatch(r"[0-9A-Fa-f]{8}", vm)
             or not re.fullmatch(r"[A-Za-z]+", mode)
             or not re.fullmatch(r"ClassMesh-commercial-reference-lab-[0-9a-f]{32}", scope)):
@@ -63,9 +63,12 @@ def invoke_encoded(vm, mode, scope, probe, admin, expected_exit=0, digests=None)
     # VMPal reserves 124 for timeout, 125 for unavailable and 128+N for signals.
     if result.returncode in (124, 125) or not 0 <= result.returncode < 128:
         raise UnknownGuestOutcome(f"{mode}: guest outcome unknown (exit {result.returncode})")
+    witnesses = result.stdout.splitlines()
+    if "NATIVE_COMMIT_STARTED" in witnesses and (
+        result.returncode != expected_exit or commit_witness not in witnesses
+    ):
+        raise UnknownGuestOutcome(f"{mode}: verify the native commit outcome before cleanup")
     if result.returncode != expected_exit:
-        if "NATIVE_COMMIT_STARTED" in result.stdout.splitlines():
-            raise UnknownGuestOutcome(f"{mode}: verify the native commit outcome before cleanup")
         raise RuntimeError(f"{mode}: exit {result.returncode}: {result.stderr} {result.stdout}")
     return result.stdout
 
