@@ -1,5 +1,7 @@
 """Host-only checkpoint orchestration and guest outcome regressions."""
 import base64
+from contextlib import redirect_stdout
+import io
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -70,9 +72,16 @@ class CheckpointDriverTest(unittest.TestCase):
 
     def test_unknown_interruption_keeps_files_and_registry_for_inspection(self):
         guest, calls = self.setup_guest({"InterruptCheckpoint": UnknownGuestOutcome("unavailable")})
-        with self.assertRaises(UnknownGuestOutcome):
+        evidence = io.StringIO()
+        with redirect_stdout(evidence), self.assertRaises(UnknownGuestOutcome):
             lab.exercise(VM, SCOPE, guest)
         self.assertFalse(any(mode.startswith("Remove") for mode, _ in calls))
+        for witness in (
+            f"PRIMARY_DIGEST={INITIAL}", f"STAGED_DIGEST={COMMITTED}",
+            f"PRIMARY_TOKEN={PRIMARY_TOKEN}", f"STAGED_TOKEN={STAGED_TOKEN}",
+            f"INITIAL_REFERENCE_DIGEST={INITIAL}", f"INITIAL_RESERVATION={FENCE_ONE}",
+        ):
+            self.assertIn(witness, evidence.getvalue())
 
     def test_create_new_refusal_does_not_delete_unconfirmed_file_paths(self):
         guest, calls = self.setup_guest({"Stage": RuntimeError("file already exists")})

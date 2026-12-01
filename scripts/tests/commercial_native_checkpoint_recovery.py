@@ -71,10 +71,14 @@ def exercise(vm, scope, guest, restart=None):
         primary_token = witness(files, "PRIMARY_TOKEN", 64)
         staged_token = witness(files, "STAGED_TOKEN", 64)
         files_created = True
+        print(f"PRIMARY_DIGEST={primary}", f"STAGED_DIGEST={staged}",
+              f"PRIMARY_TOKEN={primary_token}", f"STAGED_TOKEN={staged_token}", sep="\n", flush=True)
         both = f"{primary}:{staged}"
 
         require(guest(vm, "SeedCheckpoint", scope, primary), "CHECKED_CHECKPOINT_COMMIT")
         original = reopen(vm, scope, guest, "ReadInitialCheckpoint", primary)
+        print(f"INITIAL_REFERENCE_DIGEST={original[0]}", f"INITIAL_RESERVATION={original[1]}",
+              sep="\n", flush=True)
         require(guest(vm, "RecoverInitial", scope, original[0]), "UNCOMMITTED_STAGE_IGNORED")
         require(guest(vm, "InterruptCheckpoint", scope, both), "INTERRUPTING_WITH_OPEN_TRANSACTION")
         if reopen(vm, scope, guest, "ReadInitialCheckpoint", primary) != original:
@@ -86,6 +90,8 @@ def exercise(vm, scope, guest, restart=None):
         committed = reopen(vm, scope, guest, "ReadCommittedCheckpoint", staged)
         if committed[1] == original[1]:
             raise RuntimeError("new commit reused the original checkpoint reservation")
+        print(f"COMMITTED_REFERENCE_DIGEST={committed[0]}", f"COMMITTED_RESERVATION={committed[1]}",
+              sep="\n", flush=True)
         require(guest(vm, "RecoverCommitted", scope, committed[0]), "EXACT_STAGED_CHECKPOINT_RECOVERED")
         require(guest(vm, "ProbeDenied", scope), "UNELEVATED_READ_WRITE_DENIED")
         if restart is not None:

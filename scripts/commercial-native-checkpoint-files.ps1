@@ -53,8 +53,8 @@ public static class CommercialCheckpointHandle {
     }
 
     public static FileStream OpenForRemoval(string path) {
-        const uint readAndDelete = 0x80010000, shareRead = 1, openExisting = 3, openReparsePoint = 0x00200000;
-        SafeFileHandle handle = CreateFileW(path, readAndDelete, shareRead, IntPtr.Zero,
+        const uint readAndDelete = 0x80010000, openExisting = 3, openReparsePoint = 0x00200000;
+        SafeFileHandle handle = CreateFileW(path, readAndDelete, 0, IntPtr.Zero,
             openExisting, openReparsePoint, IntPtr.Zero);
         if (handle.IsInvalid) {
             int error = Marshal.GetLastWin32Error();
@@ -142,6 +142,14 @@ function Remove-OwnedFile([string]$Path, [string]$Token) {
     } finally { $stream.Dispose() }
 }
 
+function Assert-FileAbsent([string]$Path) {
+    $stream = [CommercialCheckpointHandle]::OpenForRemoval($Path)
+    if ($null -ne $stream) {
+        $stream.Dispose()
+        throw 'Checkpoint file is still present'
+    }
+}
+
 function Select-Ciphertext([string[]]$Paths) {
     foreach ($path in $Paths) {
         $bytes = Read-File $path
@@ -162,9 +170,8 @@ function Assert-Generation([byte[]]$Bytes, [int]$Generation) {
 
 switch ($Mode) {
     'FilesAbsent' {
-        if ((Test-Path -LiteralPath $primary) -or (Test-Path -LiteralPath $staged)) {
-            throw 'Checkpoint path already exists'
-        }
+        Assert-FileAbsent $primary
+        Assert-FileAbsent $staged
         'CHECKPOINT_FILES_ABSENT'
     }
     'Stage' {
@@ -194,7 +201,7 @@ switch ($Mode) {
     }
     'RemoveStaged' {
         Remove-OwnedFile $staged $Digests
-        if (Test-Path -LiteralPath $staged) { throw 'Staged file removal failed' }
+        Assert-FileAbsent $staged
         'STAGED_CIPHERTEXT_REMOVED'
     }
     'RemoveFiles' {
