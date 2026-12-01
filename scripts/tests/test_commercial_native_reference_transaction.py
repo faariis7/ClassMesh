@@ -10,7 +10,8 @@ FENCE = "ab" * 16
 EXPECTED = {
     "Absent": "ABSENT", "Create": "CREATED", "Read": "EXACT_RECORD_REOPEN",
     "Abort": "TRANSACTION_ABORTED", "ReadAborted": "ABORT_REFERENCE_AND_RESERVATION_UNCHANGED",
-    "Race": f"EXACTLY_ONE_WRITER_COMMITTED\nOVERLAPPING_RESERVATION_CONFLICT\nWINNER=A\nFENCE={FENCE}",
+    "Interrupt": "INTERRUPTING_WITH_OPEN_TRANSACTION",
+    "Race": f"EXACTLY_ONE_WRITER_COMMITTED\nOVERLAPPING_RESERVATION_CONFLICT\nCHECKED_REG_FLUSH_AND_READBACK\nWINNER=A\nFENCE={FENCE}",
     "ReadWinner": f"EXACT_WINNER_REOPEN\nWINNER=A\nFENCE={FENCE}",
     "Stale": f"STALE_WRITER_REJECTED\nWINNER=A\nFENCE={FENCE}",
     "ProbeDenied": "UNELEVATED_READ_WRITE_DENIED", "Remove": "REMOVED",
@@ -67,7 +68,7 @@ class TransactionDriverTest(unittest.TestCase):
 
     def test_invocation_distinguishes_unknown_guest_status_from_completed_failure(self):
         with patch("commercial_native_reference_transaction.subprocess.run") as command:
-            for status in (124, 125, -9):
+            for status in (124, 125, 130, 143, -9):
                 command.return_value = subprocess.CompletedProcess([], status, "", "")
                 with self.assertRaises(UnknownGuestOutcome):
                     invoke(VM,"Race",SCOPE)
@@ -82,6 +83,71 @@ class TransactionDriverTest(unittest.TestCase):
             command.return_value = subprocess.CompletedProcess([],0,"UNELEVATED_READ_WRITE_DENIED","")
             self.assertEqual(invoke(VM,"ProbeDenied",SCOPE),"UNELEVATED_READ_WRITE_DENIED")
             self.assertNotIn("--admin",command.call_args.args[0])
+
+    def test_interrupted_writer_requires_exit_code_and_staged_witness(self):
+        with patch("commercial_native_reference_transaction.subprocess.run") as command:
+            command.return_value = subprocess.CompletedProcess([], 97, EXPECTED["Interrupt"], "")
+            self.assertEqual(invoke(VM, "Interrupt", SCOPE), EXPECTED["Interrupt"])
+            for status, output in [(97, ""), (0, EXPECTED["Interrupt"])]:
+                command.return_value = subprocess.CompletedProcess([], status, output, "")
+                with self.assertRaises(RuntimeError):
+                    invoke(VM, "Interrupt", SCOPE)
+
+    def test_interrupted_write_must_leave_original_reference_and_reservation(self):
+        calls = []
+        def guest(vm, mode, scope):
+            calls.append(mode)
+            if calls[-2:] == ["Interrupt", "ReadAborted"]:
+                return "UNEXPECTED_CHANGED_STATE"
+            return EXPECTED[mode]
+        with self.assertRaisesRegex(RuntimeError, "missing witness ABORT_REFERENCE"):
+            exercise(VM, SCOPE, guest)
+        self.assertNotIn("Race", calls)
+        self.assertEqual(calls[-2:], ["Remove", "Absent"])
+
+    def test_race_without_checked_native_flush_witness_is_rejected(self):
+        def guest(vm, mode, scope):
+            if mode == "Race":
+                return EXPECTED[mode].replace("CHECKED_REG_FLUSH_AND_READBACK", "")
+            return EXPECTED[mode]
+        with self.assertRaisesRegex(RuntimeError, "missing witness CHECKED_REG_FLUSH"):
+            exercise(VM, SCOPE, guest)
+
+    def test_restart_requires_exact_same_winner_before_cleanup(self):
+        calls = []
+        def guest(vm, mode, scope):
+            calls.append(mode)
+            if calls[-2:] == ["Restart", "ReadWinner"]:
+                return EXPECTED[mode].replace(FENCE, "cd" * 16)
+            return EXPECTED[mode]
+        def restart(vm):
+            calls.append("Restart")
+        with self.assertRaisesRegex(RuntimeError, "winner or reservation changed"):
+            exercise(VM, SCOPE, guest, restart)
+        self.assertEqual(calls[-4:], ["Restart", "ReadWinner", "Remove", "Absent"])
+
+    def test_unknown_restart_keeps_scope_for_recovery_after_quiescence(self):
+        calls = []
+        def guest(vm, mode, scope):
+            calls.append(mode)
+            return EXPECTED[mode]
+        def restart(vm):
+            raise UnknownGuestOutcome("restart did not reconnect")
+        with self.assertRaises(UnknownGuestOutcome):
+            exercise(VM, SCOPE, guest, restart)
+        self.assertNotIn("Remove", calls)
+
+    def test_restart_verifies_boot_time_advanced(self):
+        from commercial_native_reference_transaction import restart_windows
+        before = subprocess.CompletedProcess([], 0, "2026-12-01T13:44:44.1853220Z\n", "")
+        restarted = subprocess.CompletedProcess([], 0, "", "")
+        after = subprocess.CompletedProcess([], 0, "2026-12-01T20:30:15.0000000Z\n", "")
+        with patch("commercial_native_reference_transaction.subprocess.run") as command:
+            command.side_effect = [before, restarted, before]
+            with self.assertRaises(UnknownGuestOutcome):
+                restart_windows(VM)
+            command.side_effect = [before, restarted, after]
+            restart_windows(VM)
 
     def test_race_without_overlap_witness_is_rejected(self):
         def guest(vm,mode,scope):

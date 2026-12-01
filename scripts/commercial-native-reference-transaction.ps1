@@ -1,6 +1,6 @@
 # Disposable fixed-fixture native transaction probe; never a product adapter.
 param(
-    [Parameter(Mandatory)][ValidateSet('CompileOnly','Abort','ReadAborted','Race','ReadWinner','Stale')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('CompileOnly','Abort','Interrupt','ReadAborted','Race','ReadWinner','Stale')][string]$Mode,
     [ValidatePattern('\AClassMesh-commercial-reference-lab-[0-9a-f]{32}\z')][string]$Scope
 )
 $ErrorActionPreference = 'Stop'
@@ -147,6 +147,13 @@ public static class CommercialReferenceTransactionLab {
         if (mode == "Abort") {
             if (Attempt(scope, 65, true, null) != Result.Aborted) throw new InvalidOperationException("abort failed");
             Console.WriteLine("TRANSACTION_ABORTED");
+        } else if (mode == "Interrupt") {
+            Attempt(scope, 65, false, () => {
+                Console.WriteLine("INTERRUPTING_WITH_OPEN_TRANSACTION");
+                Console.Out.Flush();
+                Environment.Exit(97);
+            });
+            throw new InvalidOperationException("writer did not exit during the transaction");
         } else if (mode == "ReadAborted") {
             ReadAborted(scope);
             Console.WriteLine("ABORT_REFERENCE_AND_RESERVATION_UNCHANGED");
@@ -162,7 +169,7 @@ public static class CommercialReferenceTransactionLab {
                 Task<Result> b = Task.Factory.StartNew(() => {
                     if (!staged.Wait(6000)) throw new TimeoutException("writer not staged");
                     try {
-                        Result result = Attempt(scope, 66, true, null);
+                        Result result = Attempt(scope, 66, false, null);
                         conflict = result == Result.Conflicted;
                         return result;
                     } finally { checkedConflict.Set(); }
@@ -172,6 +179,7 @@ public static class CommercialReferenceTransactionLab {
                     throw new InvalidOperationException("unexpected race");
                 Console.WriteLine("EXACTLY_ONE_WRITER_COMMITTED");
                 Console.WriteLine("OVERLAPPING_RESERVATION_CONFLICT");
+                Console.WriteLine("CHECKED_REG_FLUSH_AND_READBACK");
                 Console.WriteLine(Winner(scope));
             }
         } else if (mode == "ReadWinner") {

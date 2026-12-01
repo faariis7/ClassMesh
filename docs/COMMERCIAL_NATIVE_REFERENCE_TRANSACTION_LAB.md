@@ -11,3 +11,20 @@ Native test remains mandatory once approved VM Tools connection is restored. No 
 Host driver safety follow-up: distinguish a completed guest failure from timeout, unavailable or killed guest process; no automatic cleanup while outcome may be unknown, report exact disposable scope for cleanup only after confirmed quiescence. Reject invalid VM/mode/scope before composing encoded guest invocation. RED 78369 missing host contract and 78406 invalid invocation reached mock; GREEN 78382/78393/78418 all 5 host-only unittest cases passed, with mocked guest and no real registry calls. Add host-only CI test next to compile-only check; no native runtime claim. Earlier compile-only CI on baed5a2 succeeded; exact new CI required.
 
 Independent source review PID 23675 found host interruption cleanup risk, serializable race evidence, and omitted reservation rollback/readback. Host RED PID 24007 reproduced interruption handling, GREEN 24846 seven tests; RED 25186 showed missing witness acceptance, GREEN 25199/25223 ten host-only tests. Driver now suppresses automatic cleanup on interruption/unknown guest outcome and demands explicit overlapping reservation conflict, independent abort-state read and exact winner/fence continuity. Native candidate holds writer A's staged transaction until contender B attempts reservation and reports actual conflict; B cannot commit, bounded wait fails if contention is not demonstrated. Exact 16-byte reservation is checked after commit, absence after abort, continuity after stale rejection. Encoded command 28740 bytes within 29000 cap. Native execution remains blocked (VM Tools disconnected); compilation and mocked driver tests do not establish native success. Exact CI and independent re-review required; keep draft.
+
+## Native execution and restart — 2026-12-02
+
+After authorized VMPal sign-in restored Tools 0.78, the original `365eeefbd5eef1efe1934a5da2af08c94bda9c5b` driver passed on Windows 11 24H2 ARM64 (26100.9711), scope ending `2f57db6df6c14ce0aea7bb63798f801e`. It observed two overlapping transactions and the Win32 transactional conflict, explicit rollback with the original 113 bytes and no reservation, one commit, checked flush and exact reference and 16-byte reservation readback, stale rejection, filtered-token read/write denial, and nonrecursive deletion followed by absence.
+
+The follow-up uses two commit-capable writers. The second writer attempts reservation while the first holds its open staged transaction. Its conflict must occur before the first can proceed. The process-interruption case exits the disposable writer with code 97 after both writes and before commit or explicit rollback. A new PowerShell process must reopen exactly the original reference with no reservation. The driver checks this witness and the native flush/readback witness independently. Optional `--restart` verifies that the Windows boot time advanced before reopening the exact committed bytes and reservation in another process. Unknown guest or restart outcomes preserve the fixture for recovery after quiescence.
+
+Reproduction on authorized VM1:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_commercial_native_reference*.py'
+python3 -B scripts/tests/commercial_native_reference_transaction.py --vm DF60038E --restart
+```
+
+The extended VM run exited 0, scope ending `11d520f0047445cabab96e87a836620a`, with reservation `2b38e52480edf1119386ff015b1648dd`. Windows boot time advanced from `2026-12-01T13:44:44.185322Z` to `2026-12-01T21:31:42.476648Z`. Exact post-restart readback, removal and absence passed. Host RED exposed unhandled interruption, missing restart and missing witnesses. GREEN: all 16 transaction driver tests passed.
+
+The native evidence covers a process exiting before commit and a normal Windows restart after checked flush. Abrupt power loss, a separate standard-user account or Service SID, authoritative enrollment, retained trusted parent/link attestation and production approval remain separate gates. Independent review of the final revision is pending.
