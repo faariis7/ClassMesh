@@ -49,17 +49,33 @@ class RegistryDriverTest(unittest.TestCase):
                         lab.main()
                 self.assertEqual(command.call_count, 3)
 
-    def test_completed_failure_cleans_only_the_fixture_and_confirms_absence(self):
+    def test_completed_failure_cleans_confirmed_fixture_and_checks_absence(self):
         calls = []
 
         def guest(vm, mode, scope, admin):
             self.assertEqual(scope, SCOPE)
             calls.append(mode)
-            if mode == "Create":
+            if mode == "Read":
                 raise RuntimeError("known completed failure")
+            if calls.count("Create") == 2 and mode == "Create":
+                raise RuntimeError("Refusing existing scope")
             return {"Absent": "ABSENT", "ExpectMissing": "MISSING_REFERENCE_REJECTED",
-                    "Remove": "REMOVED"}[mode]
+                    "Create": "CREATED", "Remove": "REMOVED"}[mode]
 
         with self.assertRaisesRegex(RuntimeError, "known completed failure"):
             lab.exercise(VM, SCOPE, guest)
-        self.assertEqual(calls, ["Absent", "ExpectMissing", "Create", "Remove", "Absent"])
+        self.assertEqual(calls, ["Absent", "ExpectMissing", "Create", "Create", "Read", "Remove", "Absent"])
+
+    def test_initial_create_refusal_never_deletes_existing_scope(self):
+        calls = []
+
+        def guest(vm, mode, scope, admin):
+            calls.append(mode)
+            return {
+                "Absent": "ABSENT", "ExpectMissing": "MISSING_REFERENCE_REJECTED", "Create": "REFUSED",
+                "Remove": "REMOVED",
+            }[mode]
+
+        with self.assertRaisesRegex(RuntimeError, "missing witness CREATED"):
+            lab.exercise(VM, SCOPE, guest)
+        self.assertEqual(calls, ["Absent", "ExpectMissing", "Create"])

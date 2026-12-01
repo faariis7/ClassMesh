@@ -48,6 +48,8 @@ def invoke_encoded(vm, mode, scope, probe, admin, expected_exit=0):
     if result.returncode in (124, 125) or not 0 <= result.returncode < 128:
         raise UnknownGuestOutcome(f"{mode}: guest outcome unknown (exit {result.returncode})")
     if result.returncode != expected_exit:
+        if "NATIVE_COMMIT_STARTED" in result.stdout.splitlines():
+            raise UnknownGuestOutcome(f"{mode}: verify the native commit outcome before cleanup")
         raise RuntimeError(f"{mode}: exit {result.returncode}: {result.stderr} {result.stdout}")
     return result.stdout
 
@@ -73,8 +75,10 @@ def exercise(vm, scope, guest):
     require(guest(vm, "Absent", scope, True), "ABSENT")
     require(guest(vm, "ExpectMissing", scope, True), "MISSING_REFERENCE_REJECTED")
     cleanup_safe = True
+    fixture_created = False
     try:
         require(guest(vm, "Create", scope, True), "CREATED")
+        fixture_created = True
         try:
             guest(vm, "Create", scope, True)
         except RuntimeError as error:
@@ -101,13 +105,15 @@ def exercise(vm, scope, guest):
         print(f"CLEANUP_REQUIRED_AFTER_GUEST_QUIESCED={scope}", flush=True)
         raise
     finally:
-        if cleanup_safe:
+        if cleanup_safe and fixture_created:
             try:
                 require(guest(vm, "Remove", scope, True), "REMOVED")
                 require(guest(vm, "Absent", scope, True), "ABSENT")
             except (Exception, KeyboardInterrupt):
                 print(f"CLEANUP_NOT_CONFIRMED={scope}", flush=True)
                 raise
+        elif cleanup_safe:
+            print(f"REGISTRY_CLEANUP_REQUIRES_OWNERSHIP_CHECK={scope}", flush=True)
 
 if __name__ == "__main__":
     main()

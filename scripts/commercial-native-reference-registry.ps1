@@ -56,6 +56,51 @@ function Read-ExactLabReference($parent) {
         $opened.Dispose()
     }
 }
+if ($Mode -eq 'Create') {
+    Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+
+public static class CommercialReferenceFixture {
+    [StructLayout(LayoutKind.Sequential)]
+    struct SecurityAttributes {
+        public int Length;
+        public IntPtr Descriptor;
+        [MarshalAs(UnmanagedType.Bool)] public bool Inherit;
+    }
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern int RegCreateKeyExW(SafeRegistryHandle parent, string name, uint reserved,
+        string keyClass, uint options, int access, ref SecurityAttributes security,
+        out SafeRegistryHandle key, out uint disposition);
+
+    public static RegistryKey Create(RegistryKey parent, string scope, byte[] descriptor) {
+        var pinned = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        try {
+            var security = new SecurityAttributes {
+                Length = Marshal.SizeOf(typeof(SecurityAttributes)),
+                Descriptor = pinned.AddrOfPinnedObject()
+            };
+            const int allAccess64 = (int)System.Security.AccessControl.RegistryRights.FullControl | 0x100;
+            const uint createdNew = 1;
+            SafeRegistryHandle handle;
+            uint disposition;
+            int status = RegCreateKeyExW(parent.Handle, scope, 0, null, 0, allAccess64,
+                ref security, out handle, out disposition);
+            if (status == 0 && disposition == createdNew && handle != null && !handle.IsInvalid)
+                return RegistryKey.FromHandle(handle, RegistryView.Registry64);
+            if (handle != null) handle.Dispose();
+            if (status != 0) throw new Win32Exception(status, "Fixture create failed: " + status);
+            throw new InvalidOperationException("Refusing existing scope");
+        } finally {
+            pinned.Free();
+        }
+    }
+}
+'@
+}
 $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
 $parent = $null
 $key = $null
@@ -70,8 +115,6 @@ try {
             'ABSENT'
         }
         'Create' {
-            $key = $parent.OpenSubKey($Scope, $false)
-            if ($null -ne $key) { throw 'Refusing existing scope' }
             $acl = New-Object Security.AccessControl.RegistrySecurity
             $acl.SetOwner($adminSid)
             $acl.SetAccessRuleProtection($true, $false)
@@ -79,8 +122,7 @@ try {
                 $rule = New-Object Security.AccessControl.RegistryAccessRule($sid, [Security.AccessControl.RegistryRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)
                 $acl.AddAccessRule($rule)
             }
-            $key = $parent.CreateSubKey($Scope, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::None, $acl)
-            if ($null -eq $key) { throw 'Creation failed' }
+            $key = [CommercialReferenceFixture]::Create($parent, $Scope, $acl.GetSecurityDescriptorBinaryForm())
             Assert-RestrictedAcl $key
             $key.SetValue($valueName, $record, [Microsoft.Win32.RegistryValueKind]::Binary)
             $key.Flush()
@@ -170,10 +212,11 @@ try {
             'ACL_REFERENCE_REJECTED'
         }
         'ProbeDenied' {
-            foreach ($write in @($false, $true)) {
+            foreach ($right in @([Security.AccessControl.RegistryRights]::QueryValues,
+                [Security.AccessControl.RegistryRights]::SetValue)) {
                 $denied = $false
                 try {
-                    $key = $parent.OpenSubKey($Scope, $write)
+                    $key = $parent.OpenSubKey($Scope, [Microsoft.Win32.RegistryKeyPermissionCheck]::Default, $right)
                 } catch [Security.SecurityException] {
                     $denied = $true
                 } catch [UnauthorizedAccessException] {
