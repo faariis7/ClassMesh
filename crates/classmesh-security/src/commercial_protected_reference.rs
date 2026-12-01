@@ -172,3 +172,44 @@ pub fn decode_test_reference_record(
     let digest = bytes[81..].try_into().map_err(|_| InvalidReference)?;
     ProtectedReference::from_authenticated_parts(expected_scope, generation, digest)
 }
+
+/// Classification of an independently authenticated read-back in the lab.
+/// Neither outcome is a durable commit receipt or permission to retry or
+/// authorize a session; the caller must retain an exclusive recovery fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitReadback {
+    PreviousVisible,
+    CandidateVisible,
+}
+
+/// Classify an uncertain synthetic commit using the exact expected and
+/// candidate reference and matching ciphertext. Missing or unrelated state
+/// cannot be interpreted as an enrollment, successful commit, or rollback.
+/// The caller must supply a separately authenticated, flushed read-back
+/// under exclusive writer/recovery ownership. This function cannot establish
+/// those properties, or authenticate the intent pair or the blob slots.
+pub fn classify_test_commit_readback(
+    scope: &str,
+    expected: &ProtectedReference,
+    candidate: &ProtectedReference,
+    observed: Option<&ProtectedReference>,
+    primary: Option<BlobSlot<'_>>,
+    staged: Option<BlobSlot<'_>>,
+) -> Result<CommitReadback, InvalidReference> {
+    if expected.scope != scope
+        || candidate.scope != scope
+        || expected.generation.checked_add(1) != Some(candidate.generation)
+    {
+        return Err(InvalidReference);
+    }
+    let actual = observed.ok_or(InvalidReference)?;
+    let result = if actual == expected {
+        CommitReadback::PreviousVisible
+    } else if actual == candidate {
+        CommitReadback::CandidateVisible
+    } else {
+        return Err(InvalidReference);
+    };
+    select_committed_blob(scope, actual, primary, staged)?;
+    Ok(result)
+}
