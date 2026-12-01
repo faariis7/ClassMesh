@@ -30,7 +30,9 @@ def invoke(vm, mode, scope, digests=None):
         return invoke_encoded(vm, "RecoverCommitted", scope, FILES, False, 98, digests=digests)
     if mode in ANCHOR_MODES:
         expected_exit = 97 if mode == "InterruptCheckpoint" else 0
-        return invoke_encoded(vm, mode, scope, PROBE, True, expected_exit, digests=digests)
+        commit_witness = "CHECKED_CHECKPOINT_COMMIT" if mode in ("SeedCheckpoint", "AdvanceCheckpoint") else None
+        return invoke_encoded(vm, mode, scope, PROBE, True, expected_exit,
+                              commit_witness=commit_witness, digests=digests)
     raise ValueError("invalid checkpoint lab operation")
 
 
@@ -66,6 +68,8 @@ def exercise(vm, scope, guest, restart=None):
         staged = witness(files, "STAGED_DIGEST", 64)
         if staged == primary:
             raise RuntimeError("checkpoint ciphertext digests must be distinct")
+        primary_token = witness(files, "PRIMARY_TOKEN", 64)
+        staged_token = witness(files, "STAGED_TOKEN", 64)
         files_created = True
         both = f"{primary}:{staged}"
 
@@ -90,7 +94,7 @@ def exercise(vm, scope, guest, restart=None):
                 raise RuntimeError("restart changed the committed checkpoint reservation")
             require(guest(vm, "RecoverCommitted", scope, committed[0]), "EXACT_STAGED_CHECKPOINT_RECOVERED")
             print("EXACT_CHECKPOINT_RECOVERED_AFTER_RESTART", flush=True)
-        require(guest(vm, "RemoveStaged", scope), "STAGED_CIPHERTEXT_REMOVED")
+        require(guest(vm, "RemoveStaged", scope, staged_token), "STAGED_CIPHERTEXT_REMOVED")
         require(guest(vm, "RecoverMissing", scope, committed[0]), "MISSING_COMMITTED_CHECKPOINT_REJECTED")
     except (UnknownGuestOutcome, KeyboardInterrupt):
         cleanup_safe = False
@@ -100,7 +104,8 @@ def exercise(vm, scope, guest, restart=None):
         if cleanup_safe and fixture_created:
             try:
                 if files_created:
-                    require(guest(vm, "RemoveFiles", scope), "CHECKPOINT_FILES_REMOVED")
+                    require(guest(vm, "RemoveFiles", scope, f"{primary_token}:{staged_token}"),
+                            "CHECKPOINT_FILES_REMOVED")
                     require(guest(vm, "FilesAbsent", scope), "CHECKPOINT_FILES_ABSENT")
                 elif stage_started:
                     print(f"CHECKPOINT_FILE_CLEANUP_REQUIRES_OWNERSHIP_CHECK={scope}", flush=True)

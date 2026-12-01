@@ -10,6 +10,7 @@ from commercial_native_reference_registry import UnknownGuestOutcome
 VM = "DF60038E"
 SCOPE = "ClassMesh-commercial-reference-lab-" + "a" * 32
 INITIAL, COMMITTED = "12" * 32, "34" * 32
+PRIMARY_TOKEN, STAGED_TOKEN = "56" * 32, "78" * 32
 FENCE_ONE, FENCE_TWO = "ab" * 16, "cd" * 16
 
 
@@ -20,7 +21,8 @@ class CheckpointDriverTest(unittest.TestCase):
             "Absent": "ABSENT",
             "FilesAbsent": "CHECKPOINT_FILES_ABSENT",
             "Create": "CREATED",
-            "Stage": f"STAGED_CIPHERTEXT_FLUSHED\nPRIMARY_DIGEST={INITIAL}\nSTAGED_DIGEST={COMMITTED}",
+            "Stage": (f"STAGED_CIPHERTEXT_FLUSHED\nPRIMARY_DIGEST={INITIAL}\nSTAGED_DIGEST={COMMITTED}\n"
+                      f"PRIMARY_TOKEN={PRIMARY_TOKEN}\nSTAGED_TOKEN={STAGED_TOKEN}"),
             "SeedCheckpoint": "CHECKED_CHECKPOINT_COMMIT",
             "ReadInitialCheckpoint": f"CHECKPOINT_DIGEST={INITIAL}\nFENCE={FENCE_ONE}",
             "RecoverInitial": "UNCOMMITTED_STAGE_IGNORED",
@@ -54,8 +56,8 @@ class CheckpointDriverTest(unittest.TestCase):
         self.assertIn(("AdvanceCheckpoint", f"{INITIAL}:{COMMITTED}"), calls)
         self.assertEqual(calls.count(("RecoverCommitted", COMMITTED)), 2)
         self.assertIn(("ProbeDenied", None), calls)
-        self.assertLess(calls.index(("Restart", None)), calls.index(("RemoveStaged", None)))
-        self.assertEqual(calls[-4:], [("RemoveFiles", None), ("FilesAbsent", None),
+        self.assertLess(calls.index(("Restart", None)), calls.index(("RemoveStaged", STAGED_TOKEN)))
+        self.assertEqual(calls[-4:], [("RemoveFiles", f"{PRIMARY_TOKEN}:{STAGED_TOKEN}"), ("FilesAbsent", None),
                                       ("Remove", None), ("Absent", None)])
 
     def test_wrong_anchor_digest_blocks_decryption_even_if_stage_exists(self):
@@ -78,6 +80,14 @@ class CheckpointDriverTest(unittest.TestCase):
             lab.exercise(VM, SCOPE, guest)
         self.assertNotIn(("RemoveFiles", None), calls)
         self.assertEqual(calls[-2:], [("Remove", None), ("Absent", None)])
+
+    def test_stage_without_file_identity_witness_cannot_enable_cleanup(self):
+        guest, calls = self.setup_guest({
+            "Stage": f"STAGED_CIPHERTEXT_FLUSHED\nPRIMARY_DIGEST={INITIAL}\nSTAGED_DIGEST={COMMITTED}",
+        })
+        with self.assertRaisesRegex(RuntimeError, "missing or duplicate PRIMARY_TOKEN"):
+            lab.exercise(VM, SCOPE, guest)
+        self.assertFalse(any(mode == "RemoveFiles" for mode, _ in calls))
 
     def test_initial_registry_refusal_leaves_existing_scope_and_files_alone(self):
         guest, calls = self.setup_guest({"Create": RuntimeError("Refusing existing scope")})

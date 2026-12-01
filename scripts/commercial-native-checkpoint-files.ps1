@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('FilesAbsent','Stage','RecoverInitial','RecoverCommitted','RemoveStaged',
         'RemoveFiles')][string]$Mode,
     [Parameter(Mandatory)][ValidatePattern('\AClassMesh-commercial-reference-lab-[0-9a-f]{32}\z')][string]$Scope,
-    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$Digests
+    [ValidatePattern('\A[0-9a-f]{64}(?::[0-9a-f]{64})?\z')][string]$Digests
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -11,10 +11,69 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Checkpoint file operations require the filtered guest token'
 }
-if (($Mode -in @('RecoverInitial','RecoverCommitted')) -ne [bool]$Digests) {
-    throw 'Only recovery takes an independently read digest'
-}
+$witnessCount = if ($Mode -eq 'RemoveFiles') { 2 }
+    elseif ($Mode -in @('RecoverInitial','RecoverCommitted','RemoveStaged')) { 1 } else { 0 }
+$actualCount = if ($Digests) { ($Digests -split ':').Count } else { 0 }
+if ($actualCount -ne $witnessCount) { throw 'Wrong witness count for checkpoint file operation' }
 Add-Type -AssemblyName System.Security
+Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class CommercialCheckpointHandle {
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileInformation {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
+        uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass,
+        ref byte deleteFile, uint size);
+
+    public static string Identity(SafeFileHandle handle) {
+        FileInformation info;
+        if (!GetFileInformationByHandle(handle, out info))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        const uint directory = 0x10, reparsePoint = 0x400;
+        if ((info.Attributes & (directory | reparsePoint)) != 0 || info.Links != 1)
+            throw new IOException("Checkpoint fixture must be a nonreparse file with one link");
+        return info.Volume.ToString("x8") + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8")
+            + info.Created.dwHighDateTime.ToString("x8") + info.Created.dwLowDateTime.ToString("x8");
+    }
+
+    public static FileStream OpenForRemoval(string path) {
+        const uint readAndDelete = 0x80010000, shareRead = 1, openExisting = 3, openReparsePoint = 0x00200000;
+        SafeFileHandle handle = CreateFileW(path, readAndDelete, shareRead, IntPtr.Zero,
+            openExisting, openReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid) {
+            int error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            if (error == 2) return null;
+            throw new Win32Exception(error);
+        }
+        try { return new FileStream(handle, FileAccess.Read); }
+        catch { handle.Dispose(); throw; }
+    }
+
+    public static void DeleteOnClose(SafeFileHandle handle) {
+        const int fileDispositionInfo = 4;
+        byte deleteFile = 1;
+        if (!SetFileInformationByHandle(handle, fileDispositionInfo, ref deleteFile, 1))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+}
+'@
 $protection = [Security.Cryptography.DataProtectionScope]::CurrentUser
 $entropy = [Text.Encoding]::UTF8.GetBytes('ClassMesh:commercial:checkpoint-lab:v1:' + $Scope)
 $primary = Join-Path ([IO.Path]::GetTempPath()) ($Scope + '-g1.bin')
@@ -45,6 +104,10 @@ function Get-Digest([byte[]]$Bytes) {
     finally { $sha.Dispose() }
 }
 
+function Get-FileToken([string]$Identity, [string]$Digest) {
+    return Get-Digest ([Text.Encoding]::UTF8.GetBytes($Identity + ':' + $Digest))
+}
+
 function Write-Ciphertext([string]$Path, [int]$Generation) {
     $plain = [Text.Encoding]::UTF8.GetBytes("synthetic-checkpoint-generation-${Generation}")
     $bytes = [Security.Cryptography.ProtectedData]::Protect($plain, $entropy, $protection)
@@ -57,11 +120,26 @@ function Write-Ciphertext([string]$Path, [int]$Generation) {
         if ([Convert]::ToBase64String($readback) -cne [Convert]::ToBase64String($bytes)) {
             throw 'Ciphertext staging readback differs'
         }
-        return Get-Digest $readback
+        $digest = Get-Digest $readback
+        $identity = [CommercialCheckpointHandle]::Identity($stream.SafeFileHandle)
+        return [pscustomobject]@{ Digest = $digest; Token = (Get-FileToken $identity $digest) }
     } finally {
         $stream.Dispose()
         [Array]::Clear($plain, 0, $plain.Length)
     }
+}
+
+function Remove-OwnedFile([string]$Path, [string]$Token) {
+    $stream = [CommercialCheckpointHandle]::OpenForRemoval($Path)
+    if ($null -eq $stream) { return }
+    try {
+        $identity = [CommercialCheckpointHandle]::Identity($stream.SafeFileHandle)
+        $digest = Get-Digest (Read-Ciphertext $stream)
+        if ((Get-FileToken $identity $digest) -cne $Token) {
+            throw 'Unexpected checkpoint identity or ciphertext; preserving this file'
+        }
+        [CommercialCheckpointHandle]::DeleteOnClose($stream.SafeFileHandle)
+    } finally { $stream.Dispose() }
 }
 
 function Select-Ciphertext([string[]]$Paths) {
@@ -90,11 +168,13 @@ switch ($Mode) {
         'CHECKPOINT_FILES_ABSENT'
     }
     'Stage' {
-        $oldDigest = Write-Ciphertext $primary 1
-        $newDigest = Write-Ciphertext $staged 2
+        $old = Write-Ciphertext $primary 1
+        $new = Write-Ciphertext $staged 2
         'STAGED_CIPHERTEXT_FLUSHED'
-        "PRIMARY_DIGEST=$oldDigest"
-        "STAGED_DIGEST=$newDigest"
+        "PRIMARY_DIGEST=$($old.Digest)"
+        "STAGED_DIGEST=$($new.Digest)"
+        "PRIMARY_TOKEN=$($old.Token)"
+        "STAGED_TOKEN=$($new.Token)"
     }
     'RecoverInitial' {
         Assert-Generation (Select-Ciphertext @($staged, $primary)) 1
@@ -113,13 +193,14 @@ switch ($Mode) {
         'EXACT_STAGED_CHECKPOINT_RECOVERED'
     }
     'RemoveStaged' {
-        [IO.File]::Delete($staged)
+        Remove-OwnedFile $staged $Digests
         if (Test-Path -LiteralPath $staged) { throw 'Staged file removal failed' }
         'STAGED_CIPHERTEXT_REMOVED'
     }
     'RemoveFiles' {
-        [IO.File]::Delete($primary)
-        [IO.File]::Delete($staged)
+        $tokens = $Digests -split ':'
+        Remove-OwnedFile $primary $tokens[0]
+        Remove-OwnedFile $staged $tokens[1]
         'CHECKPOINT_FILES_REMOVED'
     }
 }
