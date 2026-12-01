@@ -1,4 +1,5 @@
 """Host-only checkpoint orchestration and guest outcome regressions."""
+import base64
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -70,6 +71,30 @@ class CheckpointDriverTest(unittest.TestCase):
         with self.assertRaises(UnknownGuestOutcome):
             lab.exercise(VM, SCOPE, guest)
         self.assertFalse(any(mode.startswith("Remove") for mode, _ in calls))
+
+    def test_create_new_refusal_does_not_delete_unconfirmed_file_paths(self):
+        guest, calls = self.setup_guest({"Stage": RuntimeError("file already exists")})
+        with self.assertRaisesRegex(RuntimeError, "file already exists"):
+            lab.exercise(VM, SCOPE, guest)
+        self.assertNotIn(("RemoveFiles", None), calls)
+        self.assertEqual(calls[-2:], [("Remove", None), ("Absent", None)])
+
+    def test_initial_registry_refusal_leaves_existing_scope_and_files_alone(self):
+        guest, calls = self.setup_guest({"Create": RuntimeError("Refusing existing scope")})
+        with self.assertRaisesRegex(RuntimeError, "Refusing existing scope"):
+            lab.exercise(VM, SCOPE, guest)
+        self.assertEqual(calls, [("Absent", None), ("FilesAbsent", None), ("Create", None)])
+
+    def test_missing_ciphertext_uses_actual_recovery_mode_and_specific_exit(self):
+        with patch("commercial_native_reference_registry.subprocess.run") as command:
+            result = "MISSING_COMMITTED_CHECKPOINT_REJECTED"
+            command.return_value = subprocess.CompletedProcess([], 98, result, "")
+            self.assertEqual(lab.invoke(VM, "RecoverMissing", SCOPE, COMMITTED), result)
+            source = base64.b64decode(command.call_args.args[0][-1]).decode("utf-16-le")
+            self.assertIn("} -Mode 'RecoverCommitted'", source)
+            command.return_value = subprocess.CompletedProcess([], 0, result, "")
+            with self.assertRaises(RuntimeError):
+                lab.invoke(VM, "RecoverMissing", SCOPE, COMMITTED)
 
     def test_vmpal_runs_file_commands_filtered_and_only_anchor_commands_elevated(self):
         with patch("commercial_native_reference_registry.subprocess.run") as command:

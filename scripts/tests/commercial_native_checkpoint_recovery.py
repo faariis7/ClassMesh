@@ -11,7 +11,7 @@ from commercial_native_reference_transaction import PROBE, restart_windows
 FILES = ROOT / "commercial-native-checkpoint-files.ps1"
 FILE_MODES = (
     "FilesAbsent", "Stage", "RecoverInitial", "RecoverCommitted", "RemoveStaged",
-    "RecoverMissing", "RemoveFiles",
+    "RemoveFiles",
 )
 ANCHOR_MODES = (
     "SeedCheckpoint", "ReadInitialCheckpoint", "InterruptCheckpoint",
@@ -26,6 +26,8 @@ def invoke(vm, mode, scope, digests=None):
         return run(vm, mode, scope, mode != "ProbeDenied")
     if mode in FILE_MODES:
         return invoke_encoded(vm, mode, scope, FILES, False, digests=digests)
+    if mode == "RecoverMissing":
+        return invoke_encoded(vm, "RecoverCommitted", scope, FILES, False, 98, digests=digests)
     if mode in ANCHOR_MODES:
         expected_exit = 97 if mode == "InterruptCheckpoint" else 0
         return invoke_encoded(vm, mode, scope, PROBE, True, expected_exit, digests=digests)
@@ -51,14 +53,20 @@ def exercise(vm, scope, guest, restart=None):
     require(guest(vm, "Absent", scope), "ABSENT")
     require(guest(vm, "FilesAbsent", scope), "CHECKPOINT_FILES_ABSENT")
     cleanup_safe = True
+    fixture_created = False
+    stage_started = False
+    files_created = False
     try:
         require(guest(vm, "Create", scope), "CREATED")
+        fixture_created = True
+        stage_started = True
         files = guest(vm, "Stage", scope)
         require(files, "STAGED_CIPHERTEXT_FLUSHED")
         primary = witness(files, "PRIMARY_DIGEST", 64)
         staged = witness(files, "STAGED_DIGEST", 64)
         if staged == primary:
             raise RuntimeError("checkpoint ciphertext digests must be distinct")
+        files_created = True
         both = f"{primary}:{staged}"
 
         require(guest(vm, "SeedCheckpoint", scope, primary), "CHECKED_CHECKPOINT_COMMIT")
@@ -89,15 +97,20 @@ def exercise(vm, scope, guest, restart=None):
         print(f"CLEANUP_REQUIRED_AFTER_GUEST_QUIESCED={scope}", flush=True)
         raise
     finally:
-        if cleanup_safe:
+        if cleanup_safe and fixture_created:
             try:
-                require(guest(vm, "RemoveFiles", scope), "CHECKPOINT_FILES_REMOVED")
-                require(guest(vm, "FilesAbsent", scope), "CHECKPOINT_FILES_ABSENT")
+                if files_created:
+                    require(guest(vm, "RemoveFiles", scope), "CHECKPOINT_FILES_REMOVED")
+                    require(guest(vm, "FilesAbsent", scope), "CHECKPOINT_FILES_ABSENT")
+                elif stage_started:
+                    print(f"CHECKPOINT_FILE_CLEANUP_REQUIRES_OWNERSHIP_CHECK={scope}", flush=True)
                 require(guest(vm, "Remove", scope), "REMOVED")
                 require(guest(vm, "Absent", scope), "ABSENT")
             except (Exception, KeyboardInterrupt):
                 print(f"CLEANUP_NOT_CONFIRMED={scope}", flush=True)
                 raise
+        elif cleanup_safe:
+            print(f"REGISTRY_CLEANUP_REQUIRES_OWNERSHIP_CHECK={scope}", flush=True)
 
 
 def main():

@@ -1,7 +1,7 @@
 # Disposable CurrentUser DPAPI files for the native Registry checkpoint lab.
 param(
     [Parameter(Mandatory)][ValidateSet('FilesAbsent','Stage','RecoverInitial','RecoverCommitted','RemoveStaged',
-        'RecoverMissing','RemoveFiles')][string]$Mode,
+        'RemoveFiles')][string]$Mode,
     [Parameter(Mandatory)][ValidatePattern('\AClassMesh-commercial-reference-lab-[0-9a-f]{32}\z')][string]$Scope,
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$Digests
 )
@@ -11,7 +11,7 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Checkpoint file operations require the filtered guest token'
 }
-if (($Mode -in @('RecoverInitial','RecoverCommitted','RecoverMissing')) -ne [bool]$Digests) {
+if (($Mode -in @('RecoverInitial','RecoverCommitted')) -ne [bool]$Digests) {
     throw 'Only recovery takes an independently read digest'
 }
 Add-Type -AssemblyName System.Security
@@ -101,8 +101,14 @@ switch ($Mode) {
         'UNCOMMITTED_STAGE_IGNORED'
     }
     'RecoverCommitted' {
-        Assert-Generation (Select-Ciphertext @($primary, $staged)) 2
         Assert-Generation (Read-File $primary) 1
+        $matching = Select-Ciphertext @($primary, $staged)
+        if ($null -eq $matching) {
+            [Console]::WriteLine('MISSING_COMMITTED_CHECKPOINT_REJECTED')
+            [Console]::Out.Flush()
+            [Environment]::Exit(98)
+        }
+        Assert-Generation $matching 2
         if ($null -ne (Select-Ciphertext @($primary))) { throw 'Authentic old checkpoint accepted' }
         'EXACT_STAGED_CHECKPOINT_RECOVERED'
     }
@@ -110,11 +116,6 @@ switch ($Mode) {
         [IO.File]::Delete($staged)
         if (Test-Path -LiteralPath $staged) { throw 'Staged file removal failed' }
         'STAGED_CIPHERTEXT_REMOVED'
-    }
-    'RecoverMissing' {
-        if ($null -ne (Select-Ciphertext @($primary, $staged))) { throw 'Unexpected committed ciphertext' }
-        Assert-Generation (Read-File $primary) 1
-        'MISSING_COMMITTED_CHECKPOINT_REJECTED'
     }
     'RemoveFiles' {
         [IO.File]::Delete($primary)
