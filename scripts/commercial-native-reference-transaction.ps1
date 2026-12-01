@@ -125,6 +125,8 @@ public static class CommercialReferenceTransactionLab {
                         return Result.Aborted;
                     }
                     if (staged != null) staged();
+                    Console.WriteLine("NATIVE_COMMIT_STARTED");
+                    Console.Out.Flush();
                     CheckBool(CommitTransaction(tx), "commit");
                 }
                 // An error after commit is not a success or permission to retry.
