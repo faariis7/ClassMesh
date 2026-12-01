@@ -1,51 +1,26 @@
 """Explicitly authorized disposable VM transaction lab, not a production adapter."""
 import argparse
-import base64
 from datetime import datetime
 import pathlib
 import re
 import subprocess
 import uuid
 
-from commercial_native_reference_registry import require
+from commercial_native_reference_registry import UnknownGuestOutcome, invoke_encoded, require
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROBE = ROOT / "commercial-native-reference-transaction.ps1"
 
-class UnknownGuestOutcome(RuntimeError):
-    """Guest operation may be active; do not issue automatic cleanup."""
-
 def invoke(vm, mode, scope):
     transaction_modes = ("Abort", "Interrupt", "ReadAborted", "Race", "ReadWinner", "Stale")
     registry_modes = ("Absent", "Create", "Read", "ProbeDenied", "Remove")
-    if (not re.fullmatch(r"[0-9A-Fa-f]{8}", vm)
-            or mode not in transaction_modes + registry_modes
-            or not re.fullmatch(r"ClassMesh-commercial-reference-lab-[0-9a-f]{32}", scope)):
+    if mode not in transaction_modes + registry_modes:
         raise ValueError("invalid disposable guest invocation")
     path = PROBE if mode in transaction_modes else ROOT / "commercial-native-reference-registry.ps1"
-    script = path.read_text(encoding="utf-8")
-    source = "& {\n" + script + "\n} -Mode '" + mode + "' -Scope '" + scope + "'"
-    encoded = base64.b64encode(source.encode("utf-16-le")).decode("ascii")
-    # Leave room for the executable and flags in the Windows 32766-character command.
-    if len(encoded) > 31000:
-        raise RuntimeError("encoded probe exceeds safe command size")
-    args = ["vmpal", "exec", vm, "--timeout", "40s"]
-    if mode != "ProbeDenied":
-        args.append("--admin")
-    args += ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
-    try:
-        result = subprocess.run(args, text=True, capture_output=True, timeout=60)
-    except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-        raise UnknownGuestOutcome(f"{mode}: host timeout or interruption; guest outcome unknown") from error
-    if result.returncode in (124, 125) or not 0 <= result.returncode < 128:
-        raise UnknownGuestOutcome(f"{mode}: guest outcome unavailable ({result.returncode})")
-    if mode == "Interrupt":
-        if result.returncode != 97 or "INTERRUPTING_WITH_OPEN_TRANSACTION" not in result.stdout.splitlines():
-            raise RuntimeError(f"interrupted writer witness missing: exit {result.returncode}: {result.stderr} {result.stdout}")
-        return result.stdout
-    if result.returncode:
-        raise RuntimeError(f"{mode}: {result.returncode}: {result.stderr} {result.stdout}")
-    return result.stdout
+    output = invoke_encoded(vm, mode, scope, path, mode != "ProbeDenied", 97 if mode == "Interrupt" else 0)
+    if mode == "Interrupt" and "INTERRUPTING_WITH_OPEN_TRANSACTION" not in output.splitlines():
+        raise RuntimeError("interrupted writer witness missing")
+    return output
 
 def restart_windows(vm):
     boot_command = [
@@ -128,7 +103,7 @@ def exercise(vm, scope, guest, restart=None):
             try:
                 require(guest(vm, "Remove", scope), "REMOVED")
                 require(guest(vm, "Absent", scope), "ABSENT")
-            except Exception:
+            except (Exception, KeyboardInterrupt):
                 print(f"CLEANUP_NOT_CONFIRMED={scope}", flush=True)
                 raise
 if __name__ == "__main__":
