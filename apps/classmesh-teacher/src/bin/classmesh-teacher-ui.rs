@@ -4,6 +4,7 @@ use std::ffi::OsString;
 enum LaunchAction {
     Ui,
     Offline,
+    OfflineDx12,
     CheckLive,
     Help,
     Version,
@@ -16,6 +17,7 @@ fn parse_launch_action(args: &[OsString]) -> Result<LaunchAction, &'static str> 
         [] => Ok(LaunchAction::Ui),
         [flag] => match flag.to_str() {
             Some("--offline") => Ok(LaunchAction::Offline),
+            Some("--offline-dx12") => Ok(LaunchAction::OfflineDx12),
             Some("--check-live") => Ok(LaunchAction::CheckLive),
             Some("--help" | "-h") => Ok(LaunchAction::Help),
             Some("--version" | "-V") => Ok(LaunchAction::Version),
@@ -34,12 +36,17 @@ fn requested_action() -> LaunchAction {
 }
 
 fn print_help() {
-    println!("Usage: classmesh-teacher-ui [--offline | --check-live | --help | --version]");
+    println!(
+        "Usage: classmesh-teacher-ui [--offline | --offline-dx12 | --check-live | --help | --version]"
+    );
     println!("Live mode requires provisioned Teacher identity and approved roster verification.");
     println!(
         "--check-live verifies protected configuration and enrolled QUIC without opening a window."
     );
     println!("--offline explicitly starts the disconnected diagnostic console.");
+    println!(
+        "--offline-dx12 requires an experimental build and starts only the disconnected software-rendered console."
+    );
 }
 
 fn print_version() {
@@ -59,6 +66,19 @@ fn main() -> eframe::Result<()> {
             Ok(())
         }
         LaunchAction::Offline => classmesh_teacher::ui_egui::run_teacher_ui(),
+        LaunchAction::OfflineDx12 => {
+            #[cfg(feature = "experimental-teacher-dx12")]
+            {
+                classmesh_teacher::ui_egui::run_teacher_ui_dx12()
+            }
+            #[cfg(not(feature = "experimental-teacher-dx12"))]
+            {
+                eprintln!(
+                    "DX12 offline diagnostics require the experimental-teacher-dx12 build feature"
+                );
+                std::process::exit(2);
+            }
+        }
         LaunchAction::Help => {
             print_help();
             Ok(())
@@ -73,7 +93,10 @@ fn main() -> eframe::Result<()> {
 #[cfg(not(windows))]
 fn main() {
     match requested_action() {
-        LaunchAction::Ui | LaunchAction::Offline | LaunchAction::CheckLive => {
+        LaunchAction::Ui
+        | LaunchAction::Offline
+        | LaunchAction::OfflineDx12
+        | LaunchAction::CheckLive => {
             eprintln!("classmesh-teacher-ui is available on Windows only");
             std::process::exit(1);
         }
@@ -103,6 +126,26 @@ mod tests {
             Ok(LaunchAction::Offline)
         );
         assert_eq!(parse_launch_action(&args(&[])), Ok(LaunchAction::Ui));
+    }
+
+    #[test]
+    fn explicit_dx12_offline_diagnostic_is_never_a_live_launch() {
+        assert_eq!(
+            parse_launch_action(&args(&["--offline-dx12"])),
+            Ok(LaunchAction::OfflineDx12)
+        );
+        assert_eq!(parse_launch_action(&args(&[])), Ok(LaunchAction::Ui));
+        assert_eq!(
+            parse_launch_action(&args(&["--offline"])),
+            Ok(LaunchAction::Offline)
+        );
+    }
+
+    #[test]
+    fn dx12_offline_diagnostic_rejects_combined_and_unknown_flags() {
+        assert!(parse_launch_action(&args(&["--offline-dx12", "--check-live"])).is_err());
+        assert!(parse_launch_action(&args(&["--offline", "--offline-dx12"])).is_err());
+        assert!(parse_launch_action(&args(&["--dx12"])).is_err());
     }
 
     #[test]

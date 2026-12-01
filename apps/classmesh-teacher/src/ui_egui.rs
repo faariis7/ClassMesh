@@ -1338,6 +1338,7 @@ impl eframe::App for TeacherEguiShell {
 
 fn teacher_native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(DEFAULT_WINDOW_SIZE)
             .with_min_inner_size(MIN_WINDOW_SIZE)
@@ -1381,6 +1382,54 @@ pub fn run_teacher_ui() -> eframe::Result<()> {
     )
 }
 
+/// Experimental offline-only renderer for systems with no usable OpenGL.
+#[cfg(feature = "experimental-teacher-dx12")]
+fn teacher_dx12_native_options() -> eframe::NativeOptions {
+    let setup = eframe::egui_wgpu::WgpuSetupCreateNew {
+        instance_descriptor: wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            flags: wgpu::InstanceFlags::from_build_config(),
+            backend_options: wgpu::BackendOptions::default(),
+        },
+        power_preference: wgpu::PowerPreference::LowPower,
+        native_adapter_selector: Some(std::sync::Arc::new(|adapters, surface| {
+            adapters
+                .iter()
+                .find(|adapter| {
+                    let info = adapter.get_info();
+                    info.backend == wgpu::Backend::Dx12
+                        && info.device_type == wgpu::DeviceType::Cpu
+                        && surface.is_none_or(|surface| adapter.is_surface_supported(surface))
+                })
+                .cloned()
+                .ok_or_else(|| "No compatible DX12 CPU software adapter".to_owned())
+        })),
+        ..Default::default()
+    };
+    let mut options = teacher_native_options();
+    options.renderer = eframe::Renderer::Wgpu;
+    options.wgpu_options.wgpu_setup = setup.into();
+    options
+}
+
+#[cfg(feature = "experimental-teacher-dx12")]
+pub fn run_teacher_ui_dx12() -> eframe::Result<()> {
+    eframe::run_native(
+        APP_TITLE,
+        teacher_dx12_native_options(),
+        Box::new(|creation_context| {
+            if let Some(state) = &creation_context.wgpu_render_state {
+                let info = state.adapter.get_info();
+                eprintln!(
+                    "Offline renderer: {:?} {:?} {}",
+                    info.backend, info.device_type, info.name
+                );
+            }
+            Ok(Box::<TeacherEguiShell>::default())
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1397,6 +1446,37 @@ mod tests {
     use crate::ui_shell::{TeacherFocusUiAction, TeacherPresentationUiAction};
 
     use super::*;
+
+    #[test]
+    fn standard_teacher_native_options_preserve_glow() {
+        assert!(matches!(
+            teacher_native_options().renderer,
+            eframe::Renderer::Glow
+        ));
+    }
+
+    #[cfg(feature = "experimental-teacher-dx12")]
+    #[test]
+    fn experimental_dx12_native_options_use_explicit_software_selector() {
+        let options = teacher_dx12_native_options();
+        assert!(matches!(options.renderer, eframe::Renderer::Wgpu));
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = options.wgpu_options.wgpu_setup else {
+            panic!("expected fresh DX12 configuration");
+        };
+        assert_eq!(setup.instance_descriptor.backends, wgpu::Backends::DX12);
+        assert!(matches!(
+            setup
+                .instance_descriptor
+                .backend_options
+                .dx12
+                .shader_compiler,
+            wgpu::Dx12Compiler::Fxc
+        ));
+        let selector = setup
+            .native_adapter_selector
+            .expect("explicit adapter selection");
+        assert!(selector(&[], None).is_err());
+    }
 
     #[test]
     fn command_evidence_preserves_session_request_and_distinguishes_receipts() {
