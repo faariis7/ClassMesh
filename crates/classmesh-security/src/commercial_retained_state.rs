@@ -11,14 +11,18 @@
 //!     serde_json::from_str("{}").unwrap();
 //! ```
 
-use crate::commercial_checkpoint::{GrantCheckpoint, GrantCheckpointWire};
+use crate::commercial_checkpoint::{
+    AdvanceResult, GrantCheckpoint, GrantCheckpointWire, advance_test_grant,
+};
 use crate::commercial_committed_session::eligible_decoded_grant;
-use crate::commercial_grant::GrantIdentity;
+use crate::commercial_grant::{GrantIdentity, verify_test_grant};
 use crate::commercial_protected_reference::{BlobSlot, ProtectedReference, select_committed_blob};
 use crate::commercial_session_veto::{
     EligibilityObservation, LocalDecision, SessionIntent, compose_test_session_decision,
 };
-use crate::commercial_time::{TimeCheckpoint, TimeCheckpointWire};
+use crate::commercial_time::{
+    TimeCheckpoint, TimeCheckpointWire, TimeRequest, refresh_test_time_anchor,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -95,6 +99,25 @@ pub struct TestRetainedSession<'a> {
     pub tick_ms: u64,
 }
 
+fn read_record<'a>(
+    bytes: &'a [u8],
+    generation: u64,
+    identity: GrantIdentity<'_>,
+) -> Option<Record<'a>> {
+    if bytes.is_empty() || bytes.len() > MAX_RECORD {
+        return None;
+    }
+    let record: Record<'_> = serde_json::from_slice(bytes).ok()?;
+    let canonical = Zeroizing::new(serde_json::to_vec(&record).ok()?);
+    if canonical.as_slice() != bytes
+        || record.generation != generation
+        || !consistent(&record, identity)
+    {
+        return None;
+    }
+    Some(record)
+}
+
 fn evaluate(
     e: TestRetainedSession<'_>,
     decode: impl FnOnce(&str, &[u8]) -> Option<Zeroizing<Vec<u8>>>,
@@ -102,19 +125,7 @@ fn evaluate(
     let reference = e.reference?;
     let exact = select_committed_blob(e.identity.device, reference, e.primary, e.staged).ok()?;
     let bytes = decode(e.identity.device, exact)?;
-    if bytes.is_empty() || bytes.len() > MAX_RECORD {
-        return None;
-    }
-    let record: Record<'_> = serde_json::from_slice(&bytes).ok()?;
-    // Exact canonical representation rejects alternate positional encodings,
-    // escaped aliases, whitespace, trailing bytes and noncanonical shapes.
-    let canonical = Zeroizing::new(serde_json::to_vec(&record).ok()?);
-    if canonical.as_slice() != bytes.as_slice()
-        || record.generation != reference.generation()
-        || !consistent(&record, e.identity)
-    {
-        return None;
-    }
+    let record = read_record(&bytes, reference.generation(), e.identity)?;
     let now = record
         .time
         .observe_for_device(e.identity.device, e.boot, e.tick_ms)
@@ -149,4 +160,107 @@ pub fn evaluate_test_retained_session(
         EligibilityObservation::Unknown
     };
     compose_test_session_decision(local, intent, observation)
+}
+
+/// Observe the existing verified clock, or verify a fresh signed anchor.
+/// Refresh is explicit; a lost or invalid retained record is never enrollment.
+#[derive(Clone, Copy)]
+pub enum TestRetainedTimeAdvance<'a> {
+    Observe,
+    Refresh {
+        token: &'a str,
+        kid: &'a str,
+        key: &'a [u8],
+        request: TimeRequest<'a>,
+    },
+}
+
+/// Candidate only. The caller must protect, stage, flush, and commit under
+/// the same independently authenticated exclusive reference/recovery fence.
+/// Creating or reading this value never commits or grants local authority.
+pub struct PreparedTestRetainedState {
+    generation: u64,
+    plaintext: Zeroizing<Vec<u8>>,
+}
+
+impl PreparedTestRetainedState {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn plaintext(&self) -> &[u8] {
+        &self.plaintext
+    }
+}
+
+/// Prepare an enrolled update from exactly one committed record. No retries,
+/// writes, enrollment, or clock fallback. The existing grant is verified at
+/// its retained time (including expired signed grants); the replacement
+/// must satisfy the existing monotonic advancement checks at the new floor.
+/// An unchanged grant keeps its exact original compact representation.
+pub fn prepare_test_retained_update(
+    e: TestRetainedSession<'_>,
+    next_token: &str,
+    advance: TestRetainedTimeAdvance<'_>,
+    decode: impl FnOnce(&str, &[u8]) -> Option<Zeroizing<Vec<u8>>>,
+) -> Result<PreparedTestRetainedState, InvalidRetainedState> {
+    let reference = e.reference.ok_or(InvalidRetainedState)?;
+    let generation = reference
+        .generation()
+        .checked_add(1)
+        .filter(|g| *g <= MAX_GENERATION)
+        .ok_or(InvalidRetainedState)?;
+    let exact = select_committed_blob(e.identity.device, reference, e.primary, e.staged)
+        .map_err(|_| InvalidRetainedState)?;
+    let bytes = decode(e.identity.device, exact).ok_or(InvalidRetainedState)?;
+    let old =
+        read_record(&bytes, reference.generation(), e.identity).ok_or(InvalidRetainedState)?;
+    let verified = verify_test_grant(
+        old.token,
+        e.grant_kid,
+        e.grant_key,
+        e.identity,
+        old.time.floor(),
+    )
+    .map_err(|_| InvalidRetainedState)?;
+    if !old.grant.matches_verified_artifact(old.token, &verified) {
+        return Err(InvalidRetainedState);
+    }
+    let time = match advance {
+        TestRetainedTimeAdvance::Observe => old.time,
+        TestRetainedTimeAdvance::Refresh {
+            token,
+            kid,
+            key,
+            request,
+        } => {
+            if request.device != e.identity.device
+                || request.boot != e.boot
+                || request.received_ms > e.tick_ms
+            {
+                return Err(InvalidRetainedState);
+            }
+            refresh_test_time_anchor(token, kid, key, request, Some(&old.time))
+                .map_err(|_| InvalidRetainedState)?
+        }
+    }
+    .observe_for_device(e.identity.device, e.boot, e.tick_ms)
+    .map_err(|_| InvalidRetainedState)?;
+    let (token, grant) = match advance_test_grant(
+        next_token,
+        e.grant_kid,
+        e.grant_key,
+        e.identity,
+        time.floor(),
+        Some(&old.grant),
+    )
+    .map_err(|_| InvalidRetainedState)?
+    {
+        AdvanceResult::Accepted(g) => (next_token, g),
+        AdvanceResult::Unchanged(g) => (old.token, g),
+    };
+    let plaintext = encode_test_retained_state(generation, token, &grant, &time, e.identity)?;
+    Ok(PreparedTestRetainedState {
+        generation,
+        plaintext,
+    })
 }
