@@ -147,6 +147,22 @@ pub fn evaluate_test_dpapi_session(
     )
 }
 
+/// Native synthetic coherent-state recovery. The independently retained
+/// reference commits the complete encrypted grant/time record; the caller
+/// still establishes reference provenance, identity and OS boot/tick trust.
+pub fn evaluate_test_dpapi_retained_session(
+    local: classmesh_security::commercial_session_veto::LocalDecision,
+    intent: classmesh_security::commercial_session_veto::SessionIntent,
+    evidence: classmesh_security::commercial_retained_state::TestRetainedSession<'_>,
+) -> classmesh_security::commercial_session_veto::LocalDecision {
+    classmesh_security::commercial_retained_state::evaluate_test_retained_session(
+        local,
+        intent,
+        evidence,
+        |scope, ciphertext| unprotect_test_checkpoint(scope, ciphertext).ok(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

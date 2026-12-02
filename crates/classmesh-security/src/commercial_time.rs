@@ -24,9 +24,35 @@ pub struct TimeCheckpoint {
     anchor_floor: u64,
     floor: u64,
 }
+// Private wire adapter. Recovered arithmetic is checked before observation.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "TimeCheckpoint", deny_unknown_fields)]
+pub(crate) struct TimeCheckpointWire {
+    device: String,
+    challenge: String,
+    boot: String,
+    anchor_ms: u64,
+    last_ms: u64,
+    anchor_floor: u64,
+    floor: u64,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeUncertain;
 impl TimeCheckpoint {
+    pub(crate) fn valid_retained_for_device(&self, device: &str) -> bool {
+        self.device == device
+            && id(device)
+            && uuid(&self.challenge)
+            && uuid(&self.boot)
+            && self.anchor_ms <= self.last_ms
+            && self.last_ms <= MAX_SAFE
+            && self.last_ms - self.anchor_ms <= MAX_ELAPSED
+            && self.floor <= MAX_SAFE
+            && self
+                .anchor_floor
+                .checked_add((self.last_ms - self.anchor_ms) / 1000)
+                == Some(self.floor)
+    }
     pub(crate) fn observe_for_device(
         &self,
         device: &str,

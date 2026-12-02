@@ -16,6 +16,9 @@ use classmesh_security::commercial_checkpoint;
 use classmesh_security::commercial_committed_session;
 ```
 ```compile_fail
+use classmesh_security::commercial_retained_state;
+```
+```compile_fail
 use classmesh_security::commercial_protected_reference;
 ```
 ```compile_fail
@@ -43,6 +46,8 @@ pub mod commercial_grant;
 pub mod commercial_proof_intent;
 #[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_protected_reference;
+#[cfg(feature = "experimental-commercial-synthetic")]
+pub mod commercial_retained_state;
 #[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_session_veto;
 #[cfg(feature = "experimental-commercial-synthetic")]

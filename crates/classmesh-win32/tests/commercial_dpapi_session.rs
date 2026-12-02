@@ -243,3 +243,87 @@ fn native_dpapi_session_requires_exact_ciphertext_and_retained_signed_grant() {
         );
     }
 }
+
+#[test]
+fn native_dpapi_coherent_retained_record_rejects_mixed_generation_and_clock() {
+    use classmesh_security::commercial_retained_state::{
+        TestRetainedSession, encode_test_retained_state,
+    };
+    use classmesh_win32::commercial_dpapi::evaluate_test_dpapi_retained_session;
+    let v = fixture();
+    let key = key(&v);
+    let kid = v["kid"].as_str().unwrap();
+    let grant = token(&v, "initial");
+    let cp = checkpoint(&grant, kid, &key);
+    let clock = time(SCOPE).observe(BOOT, 101000).unwrap();
+    let record = encode_test_retained_state(2, &grant, &cp, &clock, identity()).unwrap();
+    let cipher = protect_test_checkpoint(SCOPE, &record).unwrap();
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, &cipher).unwrap();
+    let e = TestRetainedSession {
+        identity: identity(),
+        grant_kid: kid,
+        grant_key: &key,
+        reference: Some(&reference),
+        primary: Some(BlobSlot {
+            generation: 2,
+            bytes: &cipher,
+        }),
+        staged: None,
+        boot: BOOT,
+        tick_ms: 101000,
+    };
+    let start =
+        |e| evaluate_test_dpapi_retained_session(LocalDecision::Allow, SessionIntent::StartNew, e);
+    assert_eq!(start(e), LocalDecision::Allow);
+    assert_eq!(
+        start(TestRetainedSession {
+            tick_ms: 100999,
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    let wrong = ProtectedReference::for_candidate(SCOPE, 3, &cipher).unwrap();
+    assert_eq!(
+        start(TestRetainedSession {
+            reference: Some(&wrong),
+            primary: Some(BlobSlot {
+                generation: 3,
+                bytes: &cipher
+            }),
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    let older = encode_test_retained_state(1, &grant, &cp, &clock, identity()).unwrap();
+    let old_cipher = protect_test_checkpoint(SCOPE, &older).unwrap();
+    let a = BlobSlot {
+        generation: 1,
+        bytes: &old_cipher,
+    };
+    assert_eq!(
+        start(TestRetainedSession {
+            primary: Some(a),
+            staged: e.primary,
+            ..e
+        }),
+        LocalDecision::Allow
+    );
+    assert_eq!(
+        start(TestRetainedSession {
+            primary: Some(a),
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    assert_eq!(
+        evaluate_test_dpapi_retained_session(
+            LocalDecision::Allow,
+            SessionIntent::StopOrCleanup,
+            TestRetainedSession {
+                reference: None,
+                ..e
+            }
+        ),
+        LocalDecision::Allow
+    );
+}
