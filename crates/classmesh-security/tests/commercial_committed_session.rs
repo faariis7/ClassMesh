@@ -416,3 +416,147 @@ fn exact_reference_rejects_signature_alias_and_older_retained_grant() {
         LocalDecision::Deny
     );
 }
+
+#[test]
+fn decoder_only_receives_exact_selected_bytes_and_cannot_trigger_fallback() {
+    use classmesh_security::commercial_committed_session::evaluate_test_committed_session_with_decoder;
+    use zeroize::Zeroizing;
+    let v = fixture();
+    let key = key(&v);
+    let kid = v["kid"].as_str().unwrap();
+    let grant = token(&v, "initial");
+    let cp = checkpoint(&grant, kid, &key);
+    let clock = time(SCOPE);
+    let sealed = b"synthetic opaque ciphertext";
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, sealed).unwrap();
+    let slot = BlobSlot {
+        generation: 2,
+        bytes: sealed,
+    };
+    let wrong = BlobSlot {
+        generation: 2,
+        bytes: b"other ciphertext",
+    };
+    let e = TestCommittedSession {
+        identity: identity(),
+        grant_kid: kid,
+        grant_key: &key,
+        reference: Some(&reference),
+        primary: Some(wrong),
+        staged: Some(slot),
+        retained_grant: Some(&cp),
+        retained_time: Some(&clock),
+        boot: BOOT,
+        tick_ms: 1000,
+    };
+    let mut calls = 0;
+    assert_eq!(
+        evaluate_test_committed_session_with_decoder(
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            e,
+            |scope, bytes| {
+                calls += 1;
+                assert_eq!(scope, SCOPE);
+                assert_eq!(bytes, sealed);
+                Some(Zeroizing::new(grant.as_bytes().to_vec()))
+            }
+        ),
+        LocalDecision::Allow
+    );
+    assert_eq!(calls, 1);
+    for (local, intent, bad, expected) in [
+        (
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            TestCommittedSession { staged: None, ..e },
+            LocalDecision::Deny,
+        ),
+        (
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            TestCommittedSession {
+                reference: None,
+                ..e
+            },
+            LocalDecision::Deny,
+        ),
+        (
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            TestCommittedSession {
+                retained_time: None,
+                ..e
+            },
+            LocalDecision::Deny,
+        ),
+        (
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            TestCommittedSession {
+                retained_grant: None,
+                ..e
+            },
+            LocalDecision::Deny,
+        ),
+        (
+            LocalDecision::Deny,
+            SessionIntent::StartNew,
+            e,
+            LocalDecision::Deny,
+        ),
+        (
+            LocalDecision::Allow,
+            SessionIntent::ContinueExisting,
+            e,
+            LocalDecision::Allow,
+        ),
+        (
+            LocalDecision::Allow,
+            SessionIntent::StopOrCleanup,
+            e,
+            LocalDecision::Allow,
+        ),
+    ] {
+        assert_eq!(
+            evaluate_test_committed_session_with_decoder(local, intent, bad, |_, _| panic!(
+                "decoder must not run"
+            )),
+            expected
+        );
+    }
+    calls = 0;
+    let duplicate = TestCommittedSession {
+        primary: Some(slot),
+        ..e
+    };
+    assert_eq!(
+        evaluate_test_committed_session_with_decoder(
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            duplicate,
+            |_, _| {
+                calls += 1;
+                None
+            }
+        ),
+        LocalDecision::Deny
+    );
+    assert_eq!(calls, 1);
+    for decoded in [
+        vec![],
+        vec![0xff],
+        vec![b'a'; 65537],
+        token(&v, "renewed").into_bytes(),
+    ] {
+        assert_eq!(
+            evaluate_test_committed_session_with_decoder(
+                LocalDecision::Allow,
+                SessionIntent::StartNew,
+                e,
+                |_, _| Some(Zeroizing::new(decoded))
+            ),
+            LocalDecision::Deny
+        );
+    }
+}

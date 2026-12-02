@@ -1,0 +1,245 @@
+#![cfg(all(windows, feature = "experimental-commercial-synthetic"))]
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use classmesh_security::{
+    commercial_checkpoint::{
+        AdvanceResult, GrantCheckpoint, advance_test_grant, initialize_test_grant,
+    },
+    commercial_committed_session::TestCommittedSession,
+    commercial_grant::{GrantIdentity, GrantRole},
+    commercial_protected_reference::{BlobSlot, ProtectedReference},
+    commercial_session_veto::{LocalDecision, SessionIntent},
+    commercial_time::{TimeCheckpoint, TimeRequest, initialize_test_time_anchor},
+};
+use classmesh_win32::commercial_dpapi::{
+    evaluate_test_dpapi_session, protect_test_checkpoint, unprotect_test_checkpoint,
+};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
+};
+use serde_json::{Value, json};
+
+const NOW: u64 = 1_800_000_000;
+const BOOT: &str = "11111111-1111-4111-8111-111111111111";
+const CHALLENGE: &str = "22222222-2222-4222-8222-222222222222";
+const SCOPE: &str = "vector-device";
+fn identity() -> GrantIdentity<'static> {
+    GrantIdentity {
+        organization: "vector-org",
+        license: "vector-license",
+        device: SCOPE,
+        role: GrantRole::Student,
+        thumbprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    }
+}
+fn fixture() -> Value {
+    serde_json::from_str(include_str!(
+        "../../classmesh-security/tests/fixtures/commercial-grants.json"
+    ))
+    .unwrap()
+}
+fn key(v: &Value) -> Vec<u8> {
+    let mut out = vec![4];
+    for c in ["x", "y"] {
+        out.extend(
+            URL_SAFE_NO_PAD
+                .decode(v["publicJwk"][c].as_str().unwrap())
+                .unwrap(),
+        );
+    }
+    out
+}
+fn token(v: &Value, name: &str) -> String {
+    ["protected", "payload", "signature"]
+        .into_iter()
+        .map(|k| v["artifacts"][name]["compactSegments"][k].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+fn checkpoint(token: &str, kid: &str, key: &[u8]) -> GrantCheckpoint {
+    let AdvanceResult::Accepted(cp) =
+        initialize_test_grant(token, kid, key, identity(), NOW + 100).unwrap()
+    else {
+        panic!("expected initial")
+    };
+    cp
+}
+fn time(device: &str) -> TimeCheckpoint {
+    let rng = SystemRandom::new();
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let signer =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), &rng).unwrap();
+    let header =
+        json!({"alg":"ES256","kid":"test-time-session","typ":"classmesh-test-time-anchor+jwt"});
+    let payload = format!(
+        r#"{{"environment":"testing","deviceId":"{device}","challenge":"{CHALLENGE}","serverTime":{NOW}}}"#
+    );
+    let signed = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(payload)
+    );
+    let signature = signer.sign(&rng, signed.as_bytes()).unwrap();
+    let compact = format!("{}.{}", signed, URL_SAFE_NO_PAD.encode(signature.as_ref()));
+    initialize_test_time_anchor(
+        &compact,
+        "test-time-session",
+        signer.public_key().as_ref(),
+        TimeRequest {
+            device,
+            challenge: CHALLENGE,
+            boot: BOOT,
+            sent_ms: 1000,
+            received_ms: 1000,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn native_dpapi_session_requires_exact_ciphertext_and_retained_signed_grant() {
+    let v = fixture();
+    let key = key(&v);
+    let kid = v["kid"].as_str().unwrap();
+    let old = token(&v, "initial");
+    let next = token(&v, "renewed");
+    let initial = checkpoint(&old, kid, &key);
+    let AdvanceResult::Accepted(retained) =
+        advance_test_grant(&next, kid, &key, identity(), NOW + 100, Some(&initial)).unwrap()
+    else {
+        panic!("renewal")
+    };
+    let clock = time(SCOPE);
+    let old_cipher = protect_test_checkpoint(SCOPE, old.as_bytes()).unwrap();
+    let cipher = protect_test_checkpoint(SCOPE, next.as_bytes()).unwrap();
+    let alternative = protect_test_checkpoint(SCOPE, next.as_bytes()).unwrap();
+    assert_ne!(cipher, alternative);
+    assert_eq!(
+        unprotect_test_checkpoint(SCOPE, &old_cipher)
+            .unwrap()
+            .as_slice(),
+        old.as_bytes()
+    );
+    assert_eq!(
+        unprotect_test_checkpoint(SCOPE, &alternative)
+            .unwrap()
+            .as_slice(),
+        next.as_bytes()
+    );
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, &cipher).unwrap();
+    let a = BlobSlot {
+        generation: 1,
+        bytes: &old_cipher,
+    };
+    let b = BlobSlot {
+        generation: 2,
+        bytes: &cipher,
+    };
+    let e = TestCommittedSession {
+        identity: identity(),
+        grant_kid: kid,
+        grant_key: &key,
+        reference: Some(&reference),
+        primary: Some(a),
+        staged: Some(b),
+        retained_grant: Some(&retained),
+        retained_time: Some(&clock),
+        boot: BOOT,
+        tick_ms: 101000,
+    };
+    let start = |e| evaluate_test_dpapi_session(LocalDecision::Allow, SessionIntent::StartNew, e);
+    assert_eq!(start(e), LocalDecision::Allow);
+    assert_eq!(
+        start(TestCommittedSession {
+            primary: Some(b),
+            staged: None,
+            ..e
+        }),
+        LocalDecision::Allow
+    );
+    assert_eq!(
+        start(TestCommittedSession { staged: None, ..e }),
+        LocalDecision::Deny
+    );
+    assert_eq!(
+        start(TestCommittedSession {
+            staged: Some(BlobSlot {
+                generation: 2,
+                bytes: &alternative
+            }),
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    let wrong_scope = protect_test_checkpoint("other-device", next.as_bytes()).unwrap();
+    let wrong_ref = ProtectedReference::for_candidate(SCOPE, 2, &wrong_scope).unwrap();
+    assert_eq!(
+        start(TestCommittedSession {
+            reference: Some(&wrong_ref),
+            staged: Some(BlobSlot {
+                generation: 2,
+                bytes: &wrong_scope
+            }),
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    let mut damaged = cipher.clone();
+    let n = damaged.len() - 1;
+    damaged[n] ^= 1;
+    let damaged_ref = ProtectedReference::for_candidate(SCOPE, 2, &damaged).unwrap();
+    assert_eq!(
+        start(TestCommittedSession {
+            reference: Some(&damaged_ref),
+            staged: Some(BlobSlot {
+                generation: 2,
+                bytes: &damaged
+            }),
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    let old_ref = ProtectedReference::for_candidate(SCOPE, 1, &old_cipher).unwrap();
+    assert_eq!(
+        start(TestCommittedSession {
+            reference: Some(&old_ref),
+            staged: None,
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    assert_eq!(
+        start(TestCommittedSession {
+            retained_grant: Some(&initial),
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    assert_eq!(
+        start(TestCommittedSession {
+            retained_time: None,
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    for intent in [
+        SessionIntent::ContinueExisting,
+        SessionIntent::StopOrCleanup,
+    ] {
+        assert_eq!(
+            evaluate_test_dpapi_session(
+                LocalDecision::Allow,
+                intent,
+                TestCommittedSession {
+                    reference: None,
+                    ..e
+                }
+            ),
+            LocalDecision::Allow
+        );
+        assert_eq!(
+            evaluate_test_dpapi_session(LocalDecision::Deny, intent, e),
+            LocalDecision::Deny
+        );
+    }
+}
