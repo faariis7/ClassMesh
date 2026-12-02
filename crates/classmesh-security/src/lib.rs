@@ -15,6 +15,12 @@ use classmesh_security::commercial_checkpoint;
 ```compile_fail
 use classmesh_security::commercial_protected_reference;
 ```
+```compile_fail
+use classmesh_security::commercial_proof_intent;
+```
+```compile_fail
+use classmesh_security::commercial_session_veto;
+```
 "#
 )]
 
@@ -29,7 +35,11 @@ pub mod commercial_checkpoint;
 #[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_grant;
 #[cfg(feature = "experimental-commercial-synthetic")]
+pub mod commercial_proof_intent;
+#[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_protected_reference;
+#[cfg(feature = "experimental-commercial-synthetic")]
+pub mod commercial_session_veto;
 #[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_time;
 pub mod group_media;
