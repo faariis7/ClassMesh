@@ -1,8 +1,8 @@
 //! Default-off composition of the synthetic session veto with an exact
-//! committed *public test grant* and retained grant/time checkpoints.
+//! committed synthetic grant representation and retained grant/time checkpoints.
 //! This is not the DPAPI adapter, a protected-state reader or a runtime gate.
-//! Real ciphertext must be selected and authenticated before decoding state;
-//! this model deliberately commits the public compact grant bytes directly.
+//! The public fixture path commits compact grant bytes directly. The decoder
+//! path selects exact committed ciphertext before one trusted local decode.
 
 use crate::commercial_checkpoint::{AdvanceResult, GrantCheckpoint, advance_test_grant};
 use crate::commercial_grant::{GrantIdentity, GrantStatus, verify_test_grant};
@@ -11,6 +11,9 @@ use crate::commercial_session_veto::{
     EligibilityObservation, LocalDecision, SessionIntent, compose_test_session_decision,
 };
 use crate::commercial_time::TimeCheckpoint;
+use zeroize::Zeroizing;
+
+const MAX_GRANT_BYTES: usize = 65_536;
 
 /// Test inputs only. Caller must independently authenticate and coherently
 /// recover the retained reference, checkpoints, expected identity, key and
@@ -32,14 +35,22 @@ pub struct TestCommittedSession<'a> {
     pub tick_ms: u64,
 }
 
-fn eligible(e: TestCommittedSession<'_>) -> Option<()> {
+fn eligible(
+    e: TestCommittedSession<'_>,
+    decode: impl FnOnce(&str, &[u8]) -> Option<Zeroizing<Vec<u8>>>,
+) -> Option<()> {
     let bytes = select_committed_blob(e.identity.device, e.reference?, e.primary, e.staged).ok()?;
-    let token = std::str::from_utf8(bytes).ok()?;
+    let retained = e.retained_grant?;
     let now = e
         .retained_time?
         .observe_for_device(e.identity.device, e.boot, e.tick_ms)
         .ok()?
         .floor();
+    let decoded = decode(e.identity.device, bytes)?;
+    if decoded.is_empty() || decoded.len() > MAX_GRANT_BYTES {
+        return None;
+    }
+    let token = std::str::from_utf8(&decoded).ok()?;
     // A valid newer signed grant is not yet the committed grant checkpoint.
     // There is no implicit enrollment, advancement or retry in this path.
     if !matches!(
@@ -49,7 +60,7 @@ fn eligible(e: TestCommittedSession<'_>) -> Option<()> {
             e.grant_key,
             e.identity,
             now,
-            e.retained_grant
+            Some(retained)
         )
         .ok()?,
         AdvanceResult::Unchanged(_)
@@ -74,10 +85,28 @@ pub fn evaluate_test_committed_session(
     intent: SessionIntent,
     evidence: TestCommittedSession<'_>,
 ) -> LocalDecision {
+    evaluate_test_committed_session_with_decoder(local, intent, evidence, |_, bytes| {
+        (bytes.len() <= MAX_GRANT_BYTES).then(|| Zeroizing::new(bytes.to_vec()))
+    })
+}
+
+/// Synthetic decoder seam for a trusted local implementation such as
+/// CurrentUser DPAPI. The closure is trusted code, not a source of
+/// authenticated state: it must decode exactly its input for this scope.
+/// A caller-supplied decoder that substitutes bytes is outside the model.
+/// Only exact selected bytes are passed once, after basic retained-state
+/// and time checks. Decode failure never retries another slot. Decoded
+/// data is bounded and zeroized on drop; no production authorization.
+pub fn evaluate_test_committed_session_with_decoder(
+    local: LocalDecision,
+    intent: SessionIntent,
+    evidence: TestCommittedSession<'_>,
+    decode: impl FnOnce(&str, &[u8]) -> Option<Zeroizing<Vec<u8>>>,
+) -> LocalDecision {
     if local == LocalDecision::Deny || intent != SessionIntent::StartNew {
         return local;
     }
-    let observed = if eligible(evidence).is_some() {
+    let observed = if eligible(evidence, decode).is_some() {
         EligibilityObservation::Eligible
     } else {
         EligibilityObservation::Unknown

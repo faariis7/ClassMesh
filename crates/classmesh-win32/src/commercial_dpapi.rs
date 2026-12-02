@@ -130,6 +130,23 @@ pub fn unprotect_test_checkpoint(scope: &str, cipher: &[u8]) -> io::Result<Zeroi
     transform(scope, cipher, false)
 }
 
+/// Native testing-only composition using exact committed ciphertext and
+/// the fixed CurrentUser DPAPI decoder. All independent reference, retained
+/// grant/time, boot and expected identity provenance requirements of the
+/// portable lab still apply. Not a persistent store or Service identity.
+pub fn evaluate_test_dpapi_session(
+    local: classmesh_security::commercial_session_veto::LocalDecision,
+    intent: classmesh_security::commercial_session_veto::SessionIntent,
+    evidence: classmesh_security::commercial_committed_session::TestCommittedSession<'_>,
+) -> classmesh_security::commercial_session_veto::LocalDecision {
+    classmesh_security::commercial_committed_session::evaluate_test_committed_session_with_decoder(
+        local,
+        intent,
+        evidence,
+        |scope, ciphertext| unprotect_test_checkpoint(scope, ciphertext).ok(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
