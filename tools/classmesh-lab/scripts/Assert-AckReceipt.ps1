@@ -25,11 +25,25 @@ function Assert-AckReceipt([string]$Path, [datetime]$NotBeforeUtc = [datetime]::
     if ($item.Length -gt 256 -or $item.Length -le 0) {
         throw 'Receipt size outside bounded ACK evidence'
     }
+    # Recheck the bound while reading the opened file. One extra byte detects
+    # growth after the directory metadata was read.
+    $bytes = [byte[]]::new(257)
+    $length = 0
+    $stream = [IO.File]::Open($item.FullName, 'Open', 'Read', 'Read')
+    try {
+        while ($length -lt $bytes.Length) {
+            $count = $stream.Read($bytes, $length, $bytes.Length - $length)
+            if ($count -eq 0) { break }
+            $length += $count
+        }
+    } finally { $stream.Dispose() }
+    if ($length -eq 0 -or $length -eq $bytes.Length) {
+        throw 'Receipt size outside bounded ACK evidence'
+    }
     # Decode strictly: Windows PowerShell 5.1 Get-Content may silently replace
     # malformed UTF-8, making different bytes appear to be the same evidence.
-    $bytes = [IO.File]::ReadAllBytes($item.FullName)
     $decoder = New-Object System.Text.UTF8Encoding($false, $true)
-    $decoded = $decoder.GetString($bytes)
+    $decoded = $decoder.GetString($bytes, 0, $length)
     if ($decoded.IndexOf([char]0) -ge 0 -or $decoded.Contains([char]13)) {
         throw 'ACK evidence contains NUL or CR'
     }
