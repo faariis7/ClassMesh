@@ -149,6 +149,18 @@ fn correctly_signed_but_invalid_claims_are_rejected() {
         )
     };
     assert!(verify(header, &baseline.to_string()).is_ok());
+    assert!(verify(&format!(" \t\n{header}"), &baseline.to_string()).is_ok());
+    let positional_header = r#"["ES256","test-ephemeral","classmesh-test-lease-v2+jwt"]"#;
+    let mut positional_confirmation = baseline.clone();
+    positional_confirmation["cnf"] = serde_json::json!([identity().thumbprint]);
+    assert_eq!(
+        (
+            verify(positional_header, &baseline.to_string()).is_err(),
+            verify(header, &positional_confirmation.to_string()).is_err(),
+        ),
+        (true, true),
+        "the protected header and confirmation must both be JSON objects"
+    );
     for (field, value) in [
         (
             "iss",

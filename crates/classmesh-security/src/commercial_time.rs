@@ -1,5 +1,5 @@
 //! Synthetic signed time, not an OS-authenticated boot or durable time source.
-use crate::commercial_grant::{decode, id, uuid};
+use crate::commercial_grant::{decode, decode_json_object, id, uuid};
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 
@@ -101,8 +101,8 @@ fn accept_test_time_anchor(
     if parts.next().is_some() {
         return Err(TimeUncertain);
     }
-    let header: Header = serde_json::from_slice(&decode(h).map_err(|_| TimeUncertain)?)
-        .map_err(|_| TimeUncertain)?;
+    let header: Header =
+        decode_json_object(&decode(h).map_err(|_| TimeUncertain)?).map_err(|_| TimeUncertain)?;
     if header.alg != "ES256" || header.kid != kid || header.typ != "classmesh-test-time-anchor+jwt"
     {
         return Err(TimeUncertain);
