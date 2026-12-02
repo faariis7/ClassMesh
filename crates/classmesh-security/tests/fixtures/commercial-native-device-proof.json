@@ -1,0 +1,48 @@
+[
+  {
+    "provider": "Microsoft Software Key Storage Provider",
+    "publicKey": {
+      "crv": "P-256",
+      "kty": "EC",
+      "x": "N_oKrGv1Ph98ZOGcdH8nFJKG5RDznJLdEZ8Juj44ZcQ",
+      "y": "TBO6fr7wsWWXkqPLYCE6ZsFL-5eV2rmMWGgrPavIrC4"
+    },
+    "proofs": [
+      {
+        "payload": "[\"ClassMesh:registered-device-proof:v1\",\"LEASE_RENEWAL\",\"synthetic-org\",\"synthetic-license\",\"STUDENT\",\"synthetic-device\",\"synthetic-operation-0001\",\"e7a02b16-413d-4adc-a99c-06a45df01252\",\"juOuKigt8oU6FRiJPhrqyUisX7PoofaP9aev3Gse6gs\",1,\"9n0nDcaqJYv7MRvvI5wBRf0dCbffEHWRsOgLUMsVY2Y\",1800000300]",
+        "signature": "LDWLgPM72NlNF_imYIS0LJ6jYw8wwbQnodBwmW-NHj0aYyIkxlBa0WTMWMmIdKz-38zBxvk5h9qm1gtuSbaMlg"
+      },
+      {
+        "payload": "[\"ClassMesh:registered-device-proof:v1\",\"INITIAL_GRANT_RECOVERY\",\"synthetic-org\",\"synthetic-license\",\"STUDENT\",\"synthetic-device\",\"synthetic-operation-0001\",\"83375679-c7f9-428e-b649-7b072fafec8c\",\"juOuKigt8oU6FRiJPhrqyUisX7PoofaP9aev3Gse6gs\",1,\"LpbVB9QALQ1f01Ut_XC9U3-auqSgMXKPr2RoaeT4MgQ\",1800000300]",
+        "signature": "UVeWCicsf-r7BTv9U5nHrWE2PKgGcgAHNscufFtVbJJi8PILJ3eDemhLqfI9mCX924A9S8SXQZL4hUlq0c8XuA"
+      },
+      {
+        "payload": "[\"ClassMesh:offline-registered-device-proof:v1\",\"LEASE_RENEWAL\",\"synthetic-org\",\"synthetic-license\",\"STUDENT\",\"synthetic-device\",\"synthetic-operation-0001\",\"84f89267-626a-4f9a-a770-234c987e5180\",\"juOuKigt8oU6FRiJPhrqyUisX7PoofaP9aev3Gse6gs\",1,\"KO1W5Dg_ALgfrzmZEmGpC7mJJ36FTMEY2WpHAnx6oS8\",1800000300]",
+        "signature": "S5WewI_nZHqv3qeWTtw3Vp7qogOygk5vmhdg6PTBZ3OFt4BqeT9WhzR331EPZD6R_KgwdKTMXjtFxx_ipDyTtw"
+      }
+    ]
+  },
+  {
+    "provider": "Microsoft Platform Crypto Provider",
+    "publicKey": {
+      "crv": "P-256",
+      "kty": "EC",
+      "x": "r_gF0JXXEqfRZht86u__K2FhQbGWoD2hXNQi7_EfMgQ",
+      "y": "TMg_lXOAUOidE7u0gfwI9nEOFfBqL4ry1EpDqUJr6fI"
+    },
+    "proofs": [
+      {
+        "payload": "[\"ClassMesh:registered-device-proof:v1\",\"LEASE_RENEWAL\",\"synthetic-org\",\"synthetic-license\",\"STUDENT\",\"synthetic-device\",\"synthetic-operation-0001\",\"41f11cc9-cf1d-4a4b-b916-aadc429ee01b\",\"kOCrBoz01eHseRwKRfO1cKJi6UlxbCxxeJ6fDznSInM\",1,\"5AigBtPhFsNZW98n7pjT-tqKNPH9JoTtfZfY0KZpsEk\",1800000300]",
+        "signature": "1J4E1_QgOMQDkA4PA91NjypDUkHbU29gGXALBfUimGrrO9Pl66ugKrszcSXcLsjPjRvHqi8PiQtDlirNHXukow"
+      },
+      {
+        "payload": "[\"ClassMesh:registered-device-proof:v1\",\"INITIAL_GRANT_RECOVERY\",\"synthetic-org\",\"synthetic-license\",\"STUDENT\",\"synthetic-device\",\"synthetic-operation-0001\",\"1edc64f1-0d37-484d-96c8-3ff7727247b5\",\"kOCrBoz01eHseRwKRfO1cKJi6UlxbCxxeJ6fDznSInM\",1,\"fFN3UhOZQzUhMUYzo3CO6zZItm9RD0gXpIf4lfPV0qw\",1800000300]",
+        "signature": "AU5I_fxojzGgo0bCwLp6vy7UOHcy_tDGHNZOM0p5keei_aPNd4UeWPV7UTdHJVhLPPCXcZbZOvj0VRPDFxztaw"
+      },
+      {
+        "payload": "[\"ClassMesh:offline-registered-device-proof:v1\",\"LEASE_RENEWAL\",\"synthetic-org\",\"synthetic-license\",\"STUDENT\",\"synthetic-device\",\"synthetic-operation-0001\",\"5201c4e0-3f85-4a73-8cc8-4dff6052ccbf\",\"kOCrBoz01eHseRwKRfO1cKJi6UlxbCxxeJ6fDznSInM\",1,\"hW7cbWiquxhjbEfWYmNmfBz0WZRt8ES7dOdOFMkDmXE\",1800000300]",
+        "signature": "C6qvAoXmYyifdtBjme8Jlkm6B8WkoD8YypqQtFIY8_vMl7dscXZf6TOclNEiJf1g0zFYt4ltxN37Y1v4Z1FbrA"
+      }
+    ]
+  }
+]
