@@ -4,9 +4,25 @@
 use crate::commercial_grant::{GrantIdentity, GrantRole, GrantStatus, verify_test_grant};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantCheckpoint {
+    organization: String,
+    license: String,
+    device: String,
+    role: GrantRole,
+    thumbprint: String,
+    sequence: u64,
+    term_revision: u64,
+    issued_at: u64,
+    grant_id: String,
+    artifact_digest: [u8; 32],
+}
+// Private wire adapter: the public checkpoint itself is not deserializable.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "GrantCheckpoint", deny_unknown_fields)]
+pub(crate) struct GrantCheckpointWire {
     organization: String,
     license: String,
     device: String,
@@ -28,7 +44,10 @@ impl GrantCheckpoint {
     pub fn artifact_digest(&self) -> &[u8; 32] {
         &self.artifact_digest
     }
-    fn matches(&self, identity: GrantIdentity<'_>) -> bool {
+    pub(crate) fn matches_exact_artifact(&self, token: &str, time_floor: u64) -> bool {
+        self.issued_at <= time_floor && self.artifact_digest == hash(token.as_bytes())
+    }
+    pub(crate) fn matches(&self, identity: GrantIdentity<'_>) -> bool {
         self.organization == identity.organization
             && self.license == identity.license
             && self.device == identity.device

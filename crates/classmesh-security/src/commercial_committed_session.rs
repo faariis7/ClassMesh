@@ -51,25 +51,24 @@ fn eligible(
         return None;
     }
     let token = std::str::from_utf8(&decoded).ok()?;
-    // A valid newer signed grant is not yet the committed grant checkpoint.
-    // There is no implicit enrollment, advancement or retry in this path.
+    eligible_decoded_grant(token, e.grant_kid, e.grant_key, e.identity, now, retained)
+}
+
+pub(crate) fn eligible_decoded_grant(
+    token: &str,
+    kid: &str,
+    key: &[u8],
+    identity: GrantIdentity<'_>,
+    now: u64,
+    retained: &GrantCheckpoint,
+) -> Option<()> {
     if !matches!(
-        advance_test_grant(
-            token,
-            e.grant_kid,
-            e.grant_key,
-            e.identity,
-            now,
-            Some(retained)
-        )
-        .ok()?,
+        advance_test_grant(token, kid, key, identity, now, Some(retained)).ok()?,
         AdvanceResult::Unchanged(_)
     ) {
         return None;
     }
-    let verified = verify_test_grant(token, e.grant_kid, e.grant_key, e.identity, now).ok()?;
-    // No new grace policy is introduced by the lab. Grace is not affirmative
-    // eligibility for this experimental composition until policy is approved.
+    let verified = verify_test_grant(token, kid, key, identity, now).ok()?;
     matches!(
         verified.status(),
         GrantStatus::Active | GrantStatus::Perpetual
