@@ -27,6 +27,17 @@ pub struct TimeCheckpoint {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeUncertain;
 impl TimeCheckpoint {
+    pub(crate) fn observe_for_device(
+        &self,
+        device: &str,
+        boot: &str,
+        tick: u64,
+    ) -> Result<Self, TimeUncertain> {
+        if self.device != device {
+            return Err(TimeUncertain);
+        }
+        self.observe(boot, tick)
+    }
     pub fn floor(&self) -> u64 {
         self.floor
     }
