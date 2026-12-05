@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ClassMesh $(Role) ($(Label))" Manufacturer="ClassMesh"
+           Scope="perMachine" Version="$(Version)" UpgradeCode="$(UpgradeCode)"
+           ProductCode="$(ProductCode)" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="no"
+                  DowngradeErrorMessage="A newer or parallel ClassMesh $(Role) version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <!-- The transaction removes the earlier product after file costing.
+         Stage the exact selected package files even if their PE versions match. -->
+    <SetProperty Id="REINSTALLMODE" Value="amus" Before="CostInitialize" Sequence="both"
+                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+
+    <Launch Condition="Installed OR (VersionNT64 AND Msix64)"
+            Message="ClassMesh requires x64 Windows." />
+    <Property Id="VCX64RUNTIME">
+      <DirectorySearch Id="FindVcRuntime" Path="[System64Folder]" Depth="0">
+        <FileSearch Id="FindVcRuntime" Name="vcruntime140.dll" MinVersion="$(MinimumVcRuntime)" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="VCX64RUNTIME1">
+      <DirectorySearch Id="FindVcRuntime1" Path="[System64Folder]" Depth="0">
+        <FileSearch Id="FindVcRuntime1" Name="vcruntime140_1.dll" MinVersion="$(MinimumVcRuntime)" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="VCX64CPP">
+      <DirectorySearch Id="FindVcCpp" Path="[System64Folder]" Depth="0">
+        <FileSearch Id="FindVcCpp" Name="msvcp140.dll" MinVersion="$(MinimumVcRuntime)" />
+      </DirectorySearch>
+    </Property>
+    <Launch Condition="Installed OR (VCX64RUNTIME AND VCX64RUNTIME1 AND VCX64CPP)"
+            Message="Install or update the Microsoft Visual C++ v14 x64 Redistributable from https://aka.ms/vc14/vc_redist.x64.exe, then retry." />
+
+    <Property Id="EXISTINGROLEFILES">
+      <DirectorySearch Id="FindRoleDirectory" Path="[ProgramFiles64Folder]$(InstallRoot)\$(Role)" Depth="0" />
+    </Property>
+    <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR NOT EXISTINGROLEFILES"
+            Message="The ClassMesh role directory already exists outside Windows Installer ownership. Ask your administrator to inspect it before continuing." />
+
+    <?if $(Role) = Student ?>
+      <Property Id="EXISTINGCLASSMESHSERVICE">
+        <RegistrySearch Id="FindClassMeshService" Root="HKLM" Bitness="always64"
+                        Key="SYSTEM\CurrentControlSet\Services\ClassMeshService"
+                        Name="ImagePath" Type="raw" />
+      </Property>
+      <Launch Condition="NOT EXISTINGCLASSMESHSERVICE"
+              Message="ClassMeshService is already registered. Use the approved Service retirement procedure before any Student MSI change." />
+    <?endif?>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="ClassMeshRoleRoot" Name="$(InstallRoot)">
+        <Directory Id="RoleFolder" Name="$(Role)">
+          <?if $(Role) = Teacher ?>
+            <Component Id="TeacherFiles" Guid="*" Bitness="always64">
+              <File Id="TeacherExecutable" Name="classmesh-teacher-ui.exe" Source="$(TeacherExe)" KeyPath="yes">
+                <Shortcut Id="TeacherDesktop" Directory="DesktopFolder" Name="ClassMesh Teacher ($(Label))"
+                          WorkingDirectory="RoleFolder" Advertise="yes" />
+                <Shortcut Id="TeacherStartMenu" Directory="ProgramMenuFolder" Name="ClassMesh Teacher ($(Label))"
+                          WorkingDirectory="RoleFolder" Advertise="yes" />
+              </File>
+              <RemoveFolder Id="RemoveRoleFolder" Directory="RoleFolder" On="uninstall" />
+            </Component>
+          <?else?>
+            <Component Id="ServiceFiles" Guid="*" Bitness="always64">
+              <File Id="ServiceExecutable" Name="classmesh-service.exe" Source="$(ServiceExe)" KeyPath="yes" />
+              <RemoveFolder Id="RemoveRoleFolder" Directory="RoleFolder" On="uninstall" />
+            </Component>
+            <Component Id="WorkerFiles" Guid="*" Bitness="always64">
+              <File Id="WorkerExecutable" Name="classmesh-worker.exe" Source="$(WorkerExe)" KeyPath="yes" />
+            </Component>
+            <Component Id="ProvisionerFiles" Guid="*" Bitness="always64">
+              <File Id="ProvisionerExecutable" Name="classmesh-trusted-provision.exe" Source="$(ProvisionerExe)" KeyPath="yes" />
+            </Component>
+          <?endif?>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <?if $(Role) = Teacher ?>
+      <StandardDirectory Id="DesktopFolder" />
+      <StandardDirectory Id="ProgramMenuFolder" />
+    <?endif?>
+
+    <Feature Id="SelectedRole" Title="ClassMesh $(Role)" Level="1">
+      <?if $(Role) = Teacher ?>
+        <ComponentRef Id="TeacherFiles" />
+      <?else?>
+        <ComponentRef Id="ServiceFiles" />
+        <ComponentRef Id="WorkerFiles" />
+        <ComponentRef Id="ProvisionerFiles" />
+      <?endif?>
+    </Feature>
+  </Package>
+</Wix>

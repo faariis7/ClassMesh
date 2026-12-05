@@ -1,3 +1,51 @@
+// A failed OS liveness query cannot authorize retaining an IPC binding.
+// Keep this policy platform-neutral so its fail-close behavior is testable
+// without installing a privileged Windows Service.
+#[cfg(any(windows, test))]
+fn worker_probe_requires_recovery<E>(probe: Result<bool, E>) -> bool {
+    !matches!(probe, Ok(true))
+}
+
+// The polling path may release the only process handle only when the OS
+// confirms exit. A failed initial liveness probe is NOT proof of exit, even
+// after TerminateProcess was attempted: terminate can fail or race with exit.
+// Retaining the handle blocks a second Worker launch until exit is observable.
+#[cfg(any(windows, test))]
+fn worker_poll_exit_confirmed<E>(
+    initial_probe: Result<bool, E>,
+    post_termination_probe: Option<Result<bool, E>>,
+) -> bool {
+    let initial_failed = initial_probe.is_err();
+    worker_probe_requires_recovery(initial_probe)
+        && (!initial_failed || post_termination_probe.is_some_and(worker_stop_may_release_handle))
+}
+
+// A failed post-termination probe must retain ownership of the process handle.
+#[cfg(any(windows, test))]
+fn worker_stop_may_release_handle<E>(probe: Result<bool, E>) -> bool {
+    matches!(probe, Ok(false))
+}
+
+// A failed launch retains ownership until the OS confirms exit.
+#[cfg(any(windows, test))]
+fn worker_failed_launch_must_retain<E>(probe: Result<bool, E>) -> bool {
+    !worker_stop_may_release_handle(probe)
+}
+
+// Service shutdown must revoke orphaned IPC even when the Worker handle
+// has already been cleared by a previous recovery path.
+#[cfg(any(windows, test))]
+fn orphaned_ipc_requires_cleanup(process_present: bool) -> bool {
+    !process_present
+}
+
+// A stop for a stale session must not tear down a different live Worker.
+// When the process handle is gone, however, its IPC generation is orphaned.
+#[cfg(any(windows, test))]
+fn stop_requires_orphan_cleanup(current_session: Option<u32>) -> bool {
+    current_session.is_none()
+}
+
 #[cfg(windows)]
 mod control_runtime;
 #[cfg(windows)]
@@ -13,6 +61,12 @@ mod telemetry_native;
 
 #[cfg(windows)]
 mod windows_service_app {
+    // Reuse the same fail-closed policies covered by native/portable tests.
+    use super::{
+        orphaned_ipc_requires_cleanup, stop_requires_orphan_cleanup,
+        worker_failed_launch_must_retain, worker_launch_slot_available, worker_poll_exit_confirmed,
+        worker_stop_may_release_handle,
+    };
     use std::ffi::OsString;
     use std::fs;
     use std::path::PathBuf;
@@ -40,7 +94,7 @@ mod windows_service_app {
     use classmesh_identity_win::{CngMachineKey, DurableMachineIdentity};
     use classmesh_protocol::control_wire::{
         FileTransferState, FileTransferStatus, InputEvent, StreamReconfigure, SystemAction,
-        TeacherInteractionKind,
+        TeacherInteractionKind, TeacherInteractionState,
     };
     use classmesh_protocol::feedback::FeedbackMessage;
     #[cfg(not(feature = "experimental-trusted-policy"))]
@@ -125,9 +179,10 @@ mod windows_service_app {
         FileTransferDispatchOutcome, FileTransferDispatchPayload, FileTransferOutboundPayload,
         FileTransferPullOwner, FocusedMediaDispatchChannels, FocusedMediaFeedback,
         FocusedMediaReconfigure, FocusedMediaStart, InputAvailability, InputDispatchChannels,
-        PresentationDispatchChannels, PresentationFeedbackBus, PresentationKeyInstallDispatch,
-        PresentationMulticastStartDispatch, PresentationUnicastStartDispatch, SystemActionDispatch,
-        SystemActionDispatchChannels, SystemActionDispatchOutcome, TeacherInteractionDispatch,
+        MediaStartCommit, PresentationDispatchChannels, PresentationFeedbackBus,
+        PresentationKeyInstallDispatch, PresentationMulticastStartDispatch,
+        PresentationUnicastStartDispatch, SystemActionDispatch, SystemActionDispatchChannels,
+        SystemActionDispatchOutcome, TeacherInteractionDispatch,
         TeacherInteractionDispatchChannels, TeacherInteractionDispatchOutcome,
         WorkerCapabilityState,
     };
@@ -147,6 +202,8 @@ mod windows_service_app {
     enum RuntimeEvent {
         Stop,
         Session(SessionEvent),
+        Sleep,
+        Wake,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -188,7 +245,8 @@ mod windows_service_app {
         control_session_id: u64,
         request_id: u64,
         expected_kind: TeacherInteractionKind,
-        reply_tx: tokio::sync::oneshot::Sender<TeacherInteractionDispatchOutcome>,
+        reply_tx: tokio::sync::mpsc::Sender<TeacherInteractionDispatchOutcome>,
+        accepted_seen: bool,
     }
 
     impl PendingTeacherInteraction {
@@ -198,6 +256,52 @@ mod windows_service_app {
                 && result.control_session_id == self.control_session_id
                 && result.request_id == self.request_id
                 && TeacherInteractionKind::try_from(result.result.kind) == Ok(self.expected_kind)
+        }
+    }
+
+    /// Preserve an exact Worker-bound request after Accepted. Only an actual
+    /// Worker Completed/Rejected/Failed response retires the correlation.
+    fn route_worker_teacher_result(
+        pending: &mut Option<PendingTeacherInteraction>,
+        result: WorkerTeacherInteractionResult,
+    ) {
+        let Some(current) = pending.as_mut() else {
+            eprintln!("ClassMesh Service ignored stale Worker Teacher interaction result");
+            return;
+        };
+        if !current.matches(&result) {
+            eprintln!("ClassMesh Service ignored miscorrelated Worker Teacher interaction result");
+            return;
+        }
+        if classmesh_protocol::teacher_interaction::validate_result(&result.result).is_err() {
+            eprintln!("ClassMesh Service ignored malformed Worker Teacher interaction result");
+            return;
+        }
+        let state = TeacherInteractionState::try_from(result.result.state);
+        let is_accepted = state == Ok(TeacherInteractionState::Accepted);
+        if is_accepted && current.accepted_seen {
+            // A duplicate progress event is not a new action, nor a final ACK.
+            return;
+        }
+        let is_terminal = matches!(
+            state,
+            Ok(TeacherInteractionState::Completed
+                | TeacherInteractionState::Rejected
+                | TeacherInteractionState::Failed)
+        );
+        if current
+            .reply_tx
+            .try_send(TeacherInteractionDispatchOutcome::Result(result.result))
+            .is_err()
+        {
+            // An undeliverable result may not be silently reported as success.
+            *pending = None;
+            return;
+        }
+        if is_terminal {
+            *pending = None;
+        } else if is_accepted {
+            current.accepted_seen = true;
         }
     }
 
@@ -245,20 +349,87 @@ mod windows_service_app {
         }
     }
 
+    // The normal dispatch timeout covers queueing. Once committed, the Worker
+    // must reach a terminal result or have its authenticated binding retired.
+    const PRESENTATION_WORKER_TERMINAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+    fn presentation_start_failure(worker_current: bool, elapsed: Duration) -> Option<&'static str> {
+        if !worker_current {
+            return Some("control.presentation.worker_exited");
+        }
+        if elapsed >= PRESENTATION_WORKER_TERMINAL_TIMEOUT {
+            return Some("control.presentation.worker_start_unresponsive");
+        }
+        None
+    }
+
+    fn admit_presentation_start(
+        slot_busy: bool,
+        commit: &MediaStartCommit,
+        reply: &tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) -> Result<(), &'static str> {
+        if slot_busy {
+            return Err("control.presentation.worker_busy");
+        }
+        if reply.is_closed() || !commit.try_commit() {
+            return Err("control.presentation.start_cancelled");
+        }
+        Ok(())
+    }
+
+    fn live_presentation_start_worker(
+        confirmed: Option<(
+            PresentationKeyInstallBinding,
+            ReceiverTelemetryCurrentWorker,
+        )>,
+        requested: PresentationKeyInstallBinding,
+        current: Option<ReceiverTelemetryCurrentWorker>,
+    ) -> Result<ReceiverTelemetryCurrentWorker, &'static str> {
+        let worker = current.ok_or("control.presentation.worker_unavailable")?;
+        if confirmed != Some((requested, worker)) {
+            return Err("control.presentation.worker_key_not_installed");
+        }
+        Ok(worker)
+    }
+
+    #[derive(Debug)]
+    struct CommittedPresentationStart {
+        worker: ReceiverTelemetryCurrentWorker,
+        committed_at: Instant,
+        reply_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+    }
+
+    impl CommittedPresentationStart {
+        fn fail_if_unresolved(
+            &self,
+            live_worker: Option<ReceiverTelemetryCurrentWorker>,
+            now: Instant,
+            fence: impl FnOnce(ReceiverTelemetryCurrentWorker),
+        ) -> Option<&'static str> {
+            let reason = presentation_start_failure(
+                live_worker == Some(self.worker),
+                now.saturating_duration_since(self.committed_at),
+            )?;
+            fence(self.worker);
+            Some(reason)
+        }
+
+        fn reply(self, result: Result<(), String>) {
+            let _ = self.reply_tx.send(result);
+        }
+    }
+
     #[derive(Debug)]
     struct PendingPresentationMulticastStart {
-        expected_process_id: u32,
-        expected_session_id: u32,
         start: ServicePresentationMulticastStart,
         key_binding: PresentationKeyInstallBinding,
-        expected_worker_generation: u64,
-        reply_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+        committed: CommittedPresentationStart,
     }
 
     impl PendingPresentationMulticastStart {
         fn matches(&self, result: &WorkerPresentationMulticastStartResult) -> bool {
-            result.process_id == self.expected_process_id
-                && result.session_id == self.expected_session_id
+            result.process_id == self.committed.worker.process_id
+                && result.session_id == self.committed.worker.session_id
                 && result.control_session_id == self.start.control_session_id
                 && result.request_id == self.start.request_id
                 && result.presentation_id == self.start.presentation_id
@@ -274,18 +445,15 @@ mod windows_service_app {
 
     #[derive(Debug)]
     struct PendingPresentationUnicastStart {
-        expected_process_id: u32,
-        expected_session_id: u32,
         start: ServicePresentationUnicastStart,
         key_binding: PresentationKeyInstallBinding,
-        expected_worker_generation: u64,
-        reply_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+        committed: CommittedPresentationStart,
     }
 
     impl PendingPresentationUnicastStart {
         fn matches(&self, result: &WorkerPresentationUnicastStartResult) -> bool {
-            result.process_id == self.expected_process_id
-                && result.session_id == self.expected_session_id
+            result.process_id == self.committed.worker.process_id
+                && result.session_id == self.committed.worker.session_id
                 && result.control_session_id == self.start.control_session_id
                 && result.request_id == self.start.request_id
                 && result.presentation_id == self.start.presentation_id
@@ -362,6 +530,12 @@ mod windows_service_app {
         }
 
         fn launch(&mut self, session: SessionId) -> WorkerManagerEvent {
+            if !worker_launch_slot_available(self.process.is_some(), self.pipe.is_some()) {
+                eprintln!(
+                    "refusing Worker launch: previous process or IPC pipe remains owned; stop and revoke it first"
+                );
+                return WorkerManagerEvent::GiveUp(session);
+            }
             let now_us = self.now_us();
             let Some(executable) = self.executable.as_deref() else {
                 eprintln!("cannot resolve classmesh-worker.exe next to the service binary");
@@ -383,7 +557,7 @@ mod windows_service_app {
                     return self.apply_restart_decision(decision);
                 }
             };
-            let mut pipe = match NamedPipeServer::create_for_user(&pipe_name, &user_sid) {
+            let mut pipe = match NamedPipeServer::create_worker_pipe(&pipe_name, &user_sid) {
                 Ok(pipe) => pipe,
                 Err(error) => {
                     eprintln!(
@@ -397,33 +571,36 @@ mod windows_service_app {
 
             let extra_args = [OsString::from("--pipe"), OsString::from(&pipe_name)];
             match launch_worker_in_session(session.0, executable, &extra_args) {
-                Ok(mut process) => {
+                Ok(process) => {
                     let process_id = process.process_id();
                     if let Err(error) = pipe.accept_expected(process_id, session.0) {
                         eprintln!(
                             "Worker IPC peer validation failed for pid {process_id}, session {}: {error}",
                             session.0
                         );
-                        let _ = process.terminate(1);
+                        self.quarantine_failed_launch(process);
                         let decision = self.watchdog.launch_failed(session);
                         return self.apply_restart_decision(decision);
                     }
 
-                    if let Err(error) = authenticate_worker(&pipe, process_id, session) {
+                    if let Err(error) = process
+                        .send_service_identity(&pipe)
+                        .map_err(|error| error.to_string())
+                        .and_then(|()| authenticate_worker(&pipe, process_id, session))
+                    {
                         eprintln!(
                             "Worker IPC handshake failed for pid {process_id}, session {}: {error}",
                             session.0
                         );
-                        let _ = process.terminate(1);
+                        self.quarantine_failed_launch(process);
                         let decision = self.watchdog.launch_failed(session);
                         return self.apply_restart_decision(decision);
                     }
 
                     match pipe.try_clone() {
                         Ok(reader) => {
-                            self.capabilities
-                                .activate(worker_generation, process_id, session.0);
-                            let _capability_reader = spawn_worker_capability_reader(
+                            let (reader_start_tx, reader_start_rx) = std::sync::mpsc::channel();
+                            let capability_reader = spawn_worker_capability_reader(
                                 reader,
                                 WorkerCapabilityReaderRuntime {
                                     capabilities: Arc::clone(&self.capabilities),
@@ -450,12 +627,42 @@ mod windows_service_app {
                                     process_id,
                                     session_id: session.0,
                                 },
+                                reader_start_rx,
                             );
+                            if let Err(error) = capability_reader {
+                                eprintln!(
+                                    "Worker capability reader thread could not start for pid {process_id}: {error}"
+                                );
+                                self.quarantine_failed_launch(process);
+                                let decision = self.watchdog.launch_failed(session);
+                                return self.apply_restart_decision(decision);
+                            }
+                            self.capabilities
+                                .activate(worker_generation, process_id, session.0);
+                            // The reader must not observe EOF or a report before its
+                            // generation is active; otherwise an early clear can be lost.
+                            if reader_start_tx.send(()).is_err() {
+                                eprintln!(
+                                    "Worker capability reader exited before activation for pid {process_id}; refusing Worker activation"
+                                );
+                                let _ = self.capabilities.clear_report_if_current(
+                                    worker_generation,
+                                    process_id,
+                                    session.0,
+                                );
+                                self.quarantine_failed_launch(process);
+                                let decision = self.watchdog.launch_failed(session);
+                                return self.apply_restart_decision(decision);
+                            }
                         }
                         Err(error) => {
                             eprintln!(
-                                "Worker capability IPC reader unavailable; control remains active: {error}"
+                                "Worker capability IPC reader unavailable for pid {process_id}, session {}; refusing unaudited Worker activation: {error}",
+                                session.0
                             );
+                            self.quarantine_failed_launch(process);
+                            let decision = self.watchdog.launch_failed(session);
+                            return self.apply_restart_decision(decision);
                         }
                     }
 
@@ -481,6 +688,21 @@ mod windows_service_app {
             }
         }
 
+        fn quarantine_failed_launch(&mut self, mut process: SessionProcess) {
+            let pid = process.process_id();
+            if let Err(error) = process.terminate(1) {
+                eprintln!("failed to terminate rejected Worker {pid}: {error}");
+            }
+            self.capabilities.clear();
+            self.pipe = None;
+            if worker_failed_launch_must_retain(process.is_running()) {
+                eprintln!(
+                    "rejected Worker {pid} exit unconfirmed; retaining handle and blocking relaunch"
+                );
+                self.process = Some(process);
+            }
+        }
+
         fn stop(&mut self, session: SessionId) {
             if self
                 .pending_restart
@@ -495,10 +717,19 @@ mod windows_service_app {
                 .as_ref()
                 .is_some_and(|process| process.session_id() == session.0)
             {
+                if stop_requires_orphan_cleanup(
+                    self.process.as_ref().map(SessionProcess::session_id),
+                ) {
+                    self.capabilities.clear();
+                    self.pipe = None;
+                }
                 return;
             }
 
-            if let Some(pipe) = self.pipe.as_ref()
+            // A revoked or unobservable Worker must never receive even a
+            // graceful shutdown frame through an untrusted/stale pipe.
+            if self.current_authenticated_receiver_worker().is_some()
+                && let Some(pipe) = self.pipe.as_ref()
                 && let Err(error) = send_control(pipe, IpcControlCommand::Shutdown)
             {
                 eprintln!("failed to request graceful Worker shutdown: {error}");
@@ -526,9 +757,43 @@ mod windows_service_app {
                 }
             }
 
+            // Revocation is unconditional, but do not lose the owned process
+            // handle if termination failed or the OS cannot confirm exit.
+            // Keeping it blocks relaunch rather than orphaning a live Worker.
+            let exited = self
+                .process
+                .as_mut()
+                .is_some_and(|process| worker_stop_may_release_handle(process.is_running()));
             self.capabilities.clear();
             self.pipe = None;
-            self.process = None;
+            if exited {
+                self.process = None;
+            } else {
+                eprintln!(
+                    "Worker exit unconfirmed; retaining process ownership and refusing relaunch"
+                );
+            }
+        }
+
+        fn fence_presentation_worker(&mut self, expected: ReceiverTelemetryCurrentWorker) {
+            let Some(process) = self.process.as_mut().filter(|process| {
+                self.generation == expected.worker_generation
+                    && process.process_id() == expected.process_id
+                    && process.session_id() == expected.session_id
+            }) else {
+                return;
+            };
+            self.capabilities.clear();
+            if let Some(mut pipe) = self.pipe.take()
+                && let Err(error) = pipe.disconnect()
+            {
+                eprintln!("ClassMesh Service could not disconnect retired Worker IPC: {error}");
+            }
+            if let Err(error) = process.terminate(1) {
+                eprintln!(
+                    "ClassMesh Service could not terminate retired Presentation Worker: {error}"
+                );
+            }
         }
 
         fn stop_any(&mut self) {
@@ -539,6 +804,12 @@ mod windows_service_app {
                 .map(|process| SessionId(process.session_id()));
             if let Some(session) = session {
                 self.stop(session);
+            } else if orphaned_ipc_requires_cleanup(self.process.is_some()) {
+                // An absent process must not leave an authenticated reader
+                // generation or a live pipe behind during Service shutdown.
+                // Do not send Shutdown: there is no owned Worker to receive it.
+                self.capabilities.clear();
+                self.pipe = None;
             }
         }
 
@@ -547,13 +818,15 @@ mod windows_service_app {
             session: SessionId,
             command: IpcControlCommand,
         ) -> Result<(), WorkerControlSendError> {
+            // A session match alone does not authorize a command: the process
+            // may have exited or its capability-reader generation may have
+            // been revoked while the pipe handle remains open.
             if !self
-                .process
-                .as_ref()
-                .is_some_and(|process| process.session_id() == session.0)
+                .current_authenticated_receiver_worker()
+                .is_some_and(|peer| peer.session_id == session.0)
             {
                 eprintln!(
-                    "ignoring IPC command for session {}; no matching Worker is running",
+                    "refusing Worker IPC command for session {}; live authenticated peer binding is unavailable",
                     session.0
                 );
                 return Err(WorkerControlSendError::Unavailable);
@@ -571,15 +844,14 @@ mod windows_service_app {
         }
 
         fn send_input(&self, event: &InputEvent) -> Result<(), String> {
-            let process = self
-                .process
-                .as_ref()
-                .ok_or_else(|| "no interactive Worker is running".to_owned())?;
-            if !process
-                .is_running()
-                .map_err(|error| format!("Worker input liveness probe failed: {error}"))?
-            {
-                return Err("interactive Worker exited before input dispatch".to_owned());
+            // Input shares the same authenticated process/session/generation
+            // admission as control messages. Process liveness alone is not
+            // sufficient after a capability revocation or reader teardown.
+            if self.current_authenticated_receiver_worker().is_none() {
+                return Err(
+                    "refusing Worker input: authenticated IPC peer binding is unavailable"
+                        .to_owned(),
+                );
             }
             let pipe = self
                 .pipe
@@ -590,14 +862,6 @@ mod windows_service_app {
 
         fn current_process_id(&self) -> Option<u32> {
             self.process.as_ref().map(SessionProcess::process_id)
-        }
-
-        fn is_running_worker(&self, process_id: u32, session_id: u32) -> bool {
-            self.process.as_ref().is_some_and(|process| {
-                process.process_id() == process_id
-                    && process.session_id() == session_id
-                    && process.is_running().unwrap_or(false)
-            })
         }
 
         /// The Worker is still the OS-observed peer that passed the pipe
@@ -752,47 +1016,37 @@ mod windows_service_app {
         }
 
         fn send_presentation_multicast_start(
-            &self,
+            &mut self,
             start: ServicePresentationMulticastStart,
-        ) -> Result<(u32, u32), String> {
-            let process = self
-                .process
-                .as_ref()
-                .ok_or_else(|| "no interactive Worker is running".to_owned())?;
-            if !process.is_running().map_err(|error| {
-                format!("Worker presentation multicast liveness probe failed: {error}")
-            })? {
-                return Err(
-                    "interactive Worker exited before presentation multicast start".to_owned(),
-                );
+            worker: ReceiverTelemetryCurrentWorker,
+        ) -> Result<(), String> {
+            if self.current_authenticated_receiver_worker() != Some(worker) {
+                return Err("authenticated Worker IPC changed before Presentation start".to_owned());
             }
-            let pipe = self.pipe.as_ref().ok_or_else(|| {
-                "Worker IPC pipe is unavailable for presentation multicast start".to_owned()
-            })?;
-            send_presentation_multicast_start(pipe, start)?;
-            Ok((process.process_id(), process.session_id()))
+            let pipe = self.pipe.as_ref().expect("authenticated Worker has a pipe");
+            if let Err(error) = send_presentation_multicast_start(pipe, start) {
+                // The peer may have received part of the frame before the write failed.
+                self.fence_presentation_worker(worker);
+                return Err(error);
+            }
+            Ok(())
         }
 
         fn send_presentation_unicast_start(
-            &self,
+            &mut self,
             start: ServicePresentationUnicastStart,
-        ) -> Result<(u32, u32), String> {
-            let process = self
-                .process
-                .as_ref()
-                .ok_or_else(|| "no interactive Worker is running".to_owned())?;
-            if !process.is_running().map_err(|error| {
-                format!("Worker presentation unicast liveness probe failed: {error}")
-            })? {
-                return Err(
-                    "interactive Worker exited before presentation unicast start".to_owned(),
-                );
+            worker: ReceiverTelemetryCurrentWorker,
+        ) -> Result<(), String> {
+            if self.current_authenticated_receiver_worker() != Some(worker) {
+                return Err("authenticated Worker IPC changed before Presentation start".to_owned());
             }
-            let pipe = self.pipe.as_ref().ok_or_else(|| {
-                "Worker IPC pipe is unavailable for presentation unicast start".to_owned()
-            })?;
-            send_presentation_unicast_start(pipe, start)?;
-            Ok((process.process_id(), process.session_id()))
+            let pipe = self.pipe.as_ref().expect("authenticated Worker has a pipe");
+            if let Err(error) = send_presentation_unicast_start(pipe, start) {
+                // The peer may have received part of the frame before the write failed.
+                self.fence_presentation_worker(worker);
+                return Err(error);
+            }
+            Ok(())
         }
 
         fn send_clipboard_read(
@@ -940,17 +1194,45 @@ mod windows_service_app {
         }
 
         fn poll(&mut self) -> WorkerManagerEvent {
-            let exited = self
-                .process
-                .as_ref()
-                .and_then(|process| match process.is_running() {
-                    Ok(true) => None,
-                    Ok(false) => Some((SessionId(process.session_id()), process.process_id())),
-                    Err(error) => {
-                        eprintln!("Worker liveness probe failed: {error}");
-                        None
+            let mut unconfirmed_worker = None;
+            let exited = self.process.as_mut().and_then(|process| {
+                let probe = process.is_running();
+                let probe_failed = probe.is_err();
+                let post_termination_probe = if let Err(error) = &probe {
+                    eprintln!(
+                        "Worker liveness probe failed: {error}; revoking IPC and attempting termination"
+                    );
+                    if let Err(terminate_error) = process.terminate(1) {
+                        eprintln!(
+                            "Worker termination after failed liveness probe: {terminate_error}"
+                        );
                     }
-                });
+                    // A failed termination or liveness query may leave the
+                    // process alive. Re-probe before releasing its only handle.
+                    Some(process.is_running())
+                } else {
+                    None
+                };
+                let exit_confirmed = worker_poll_exit_confirmed(probe, post_termination_probe);
+                if probe_failed && !exit_confirmed {
+                    unconfirmed_worker = Some(SessionId(process.session_id()));
+                }
+                exit_confirmed.then_some((SessionId(process.session_id()), process.process_id()))
+            });
+
+            if let Some(session) = unconfirmed_worker {
+                // Never schedule a replacement for a Worker we still own but
+                // cannot prove has exited. Unconditionally revoke authority,
+                // preserve the process handle, and fail pending Teacher ACKs.
+                self.capabilities.clear();
+                self.pipe = None;
+                self.pending_restart = None;
+                eprintln!(
+                    "Worker exit unconfirmed in session {}; retaining handle and blocking relaunch",
+                    session.0
+                );
+                return WorkerManagerEvent::GiveUp(session);
+            }
 
             if let Some((session, process_id)) = exited {
                 eprintln!(
@@ -1034,7 +1316,8 @@ mod windows_service_app {
         pipe: NamedPipeServer,
         runtime: WorkerCapabilityReaderRuntime,
         identity: WorkerCapabilityReaderIdentity,
-    ) -> thread::JoinHandle<()> {
+        start_rx: std::sync::mpsc::Receiver<()>,
+    ) -> std::io::Result<thread::JoinHandle<()>> {
         let WorkerCapabilityReaderRuntime {
             capabilities,
             encoder_capability_cache,
@@ -1050,7 +1333,10 @@ mod windows_service_app {
             process_id: expected_process_id,
             session_id: expected_session_id,
         } = identity;
-        thread::spawn(move || {
+        thread::Builder::new().name("classmesh-worker-capability-reader".into()).spawn(move || {
+            if start_rx.recv().is_err() {
+                return;
+            }
             let mut decoder = IpcFrameDecoder::default();
             let mut buffer = [0_u8; 4096];
 
@@ -1938,6 +2224,18 @@ mod windows_service_app {
                     }
                     ServiceControlHandlerResult::NoError
                 }
+                ServiceControl::PowerEvent(windows_service::service::PowerEventParam::Suspend) => {
+                    let _ = handler_tx.send(RuntimeEvent::Sleep);
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::PowerEvent(
+                    windows_service::service::PowerEventParam::ResumeAutomatic
+                    | windows_service::service::PowerEventParam::ResumeSuspend
+                    | windows_service::service::PowerEventParam::ResumeCritical,
+                ) => {
+                    let _ = handler_tx.send(RuntimeEvent::Wake);
+                    ServiceControlHandlerResult::NoError
+                }
                 ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
                 _ => ServiceControlHandlerResult::NotImplemented,
             }
@@ -2151,6 +2449,7 @@ mod windows_service_app {
         let mut clipboard_correlation = ClipboardReadCorrelation::default();
         let clipboard_clock = Instant::now();
         let mut pending_file_pull: Option<PendingFilePull> = None;
+        let mut confirmed_presentation_worker_key = None;
         let mut pending_presentation_key_install: Option<PendingPresentationKeyInstall> = None;
         let mut pending_presentation_multicast_start: Option<PendingPresentationMulticastStart> =
             None;
@@ -2491,22 +2790,7 @@ mod windows_service_app {
             }
 
             while let Ok(result) = worker_teacher_interaction_result_rx.try_recv() {
-                let Some(pending) = pending_teacher_interaction.as_ref() else {
-                    eprintln!("ClassMesh Service ignored stale Worker Teacher interaction result");
-                    continue;
-                };
-                if !pending.matches(&result) {
-                    eprintln!(
-                        "ClassMesh Service ignored miscorrelated Worker Teacher interaction result"
-                    );
-                    continue;
-                }
-                let pending = pending_teacher_interaction
-                    .take()
-                    .expect("pending interaction checked");
-                let _ = pending
-                    .reply_tx
-                    .send(TeacherInteractionDispatchOutcome::Result(result.result));
+                route_worker_teacher_result(&mut pending_teacher_interaction, result);
             }
 
             for _ in 0..MAX_TEACHER_INTERACTIONS_PER_TICK {
@@ -2521,7 +2805,7 @@ mod windows_service_app {
                     Err(_) => {
                         let _ = dispatch
                             .reply_tx
-                            .send(TeacherInteractionDispatchOutcome::Cancelled);
+                            .try_send(TeacherInteractionDispatchOutcome::Cancelled);
                         continue;
                     }
                 };
@@ -2531,13 +2815,20 @@ mod windows_service_app {
                 {
                     let _ = dispatch
                         .reply_tx
-                        .send(TeacherInteractionDispatchOutcome::Cancelled);
+                        .try_send(TeacherInteractionDispatchOutcome::Cancelled);
+                    continue;
+                }
+                if InputAvailability::load(input_availability.as_ref()) != InputAvailability::Ready
+                {
+                    let _ = dispatch
+                        .reply_tx
+                        .try_send(TeacherInteractionDispatchOutcome::WorkerUnavailable);
                     continue;
                 }
                 if pending_teacher_interaction.is_some() {
                     let _ = dispatch
                         .reply_tx
-                        .send(TeacherInteractionDispatchOutcome::Backpressure);
+                        .try_send(TeacherInteractionDispatchOutcome::Backpressure);
                     continue;
                 }
                 let request = ServiceTeacherInteractionRequest {
@@ -2554,58 +2845,96 @@ mod windows_service_app {
                             request_id: dispatch.request_id,
                             expected_kind,
                             reply_tx: dispatch.reply_tx,
+                            accepted_seen: false,
                         });
                     }
                     Err(WorkerControlSendError::Unavailable) => {
                         let _ = dispatch
                             .reply_tx
-                            .send(TeacherInteractionDispatchOutcome::WorkerUnavailable);
+                            .try_send(TeacherInteractionDispatchOutcome::WorkerUnavailable);
                     }
                     Err(WorkerControlSendError::WriteFailed) => {
                         let _ = dispatch
                             .reply_tx
-                            .send(TeacherInteractionDispatchOutcome::WriteFailed);
+                            .try_send(TeacherInteractionDispatchOutcome::WriteFailed);
                     }
                 }
             }
 
             while let Ok(binding) = presentation_key_clear_rx.try_recv() {
+                if confirmed_presentation_worker_key
+                    .is_some_and(|(confirmed, _)| confirmed == binding)
+                {
+                    confirmed_presentation_worker_key = None;
+                }
                 // A revoked protected grant must also retire the corresponding
                 // in-process telemetry lifetime; stale clear is exact-match.
                 receiver_telemetry_runtime.revoke_matching_key(key_from_confirmed_grant(binding));
-                if pending_presentation_multicast_start
+                // A clear may race an in-flight install ACK. Retire the exact
+                // pending grant before processing Worker results this tick.
+                retire_matching_pending(
+                    &mut pending_presentation_key_install,
+                    |pending| pending.binding == binding,
+                    |pending| {
+                        let _ = pending
+                            .reply_tx
+                            .send(Err("control.presentation.key_cleared".to_owned()));
+                    },
+                );
+                let start_worker = pending_presentation_multicast_start
                     .as_ref()
-                    .is_some_and(|pending| pending.matches_key_binding(binding))
-                    && let Some(pending) = pending_presentation_multicast_start.take()
-                {
-                    let _ = pending
-                        .reply_tx
-                        .send(Err("control.presentation.key_cleared".to_owned()));
-                }
-                if pending_presentation_unicast_start
-                    .as_ref()
-                    .is_some_and(|pending| pending.matches_key_binding(binding))
-                    && let Some(pending) = pending_presentation_unicast_start.take()
-                {
-                    let _ = pending
-                        .reply_tx
-                        .send(Err("control.presentation.key_cleared".to_owned()));
-                }
+                    .filter(|pending| pending.matches_key_binding(binding))
+                    .map(|pending| pending.committed.worker)
+                    .or_else(|| {
+                        pending_presentation_unicast_start
+                            .as_ref()
+                            .filter(|pending| pending.matches_key_binding(binding))
+                            .map(|pending| pending.committed.worker)
+                    });
                 if let Err(error) = workers.clear_presentation_key(binding) {
                     eprintln!("ClassMesh Service presentation-key lifecycle clear failed: {error}");
+                    if let Some(worker) = start_worker {
+                        workers.fence_presentation_worker(worker);
+                    }
                 }
+                retire_matching_pending(
+                    &mut pending_presentation_multicast_start,
+                    |pending| pending.matches_key_binding(binding),
+                    |pending| {
+                        pending
+                            .committed
+                            .reply(Err("control.presentation.key_cleared".to_owned()))
+                    },
+                );
+                retire_matching_pending(
+                    &mut pending_presentation_unicast_start,
+                    |pending| pending.matches_key_binding(binding),
+                    |pending| {
+                        pending
+                            .committed
+                            .reply(Err("control.presentation.key_cleared".to_owned()))
+                    },
+                );
             }
 
             if pending_presentation_key_install
                 .as_ref()
                 .is_some_and(|pending| pending.reply_tx.is_closed())
                 && let Some(pending) = pending_presentation_key_install.take()
+                && let Some(worker) =
+                    workers
+                        .current_authenticated_receiver_worker()
+                        .filter(|worker| {
+                            worker.process_id == pending.expected_process_id
+                                && worker.session_id == pending.expected_session_id
+                                && worker.worker_generation == pending.expected_worker_generation
+                        })
+                && let Err(error) = workers.clear_presentation_key(pending.binding)
             {
-                if let Err(error) = workers.clear_presentation_key(pending.binding) {
-                    eprintln!(
-                        "ClassMesh Service could not clear abandoned Worker presentation key: {error}"
-                    );
-                }
+                eprintln!(
+                    "ClassMesh Service could not clear abandoned Worker presentation key: {error}"
+                );
+                workers.fence_presentation_worker(worker);
             }
 
             while let Ok(result) = worker_presentation_key_result_rx.try_recv() {
@@ -2621,10 +2950,14 @@ mod windows_service_app {
                     );
                     continue;
                 }
-                if !workers
-                    .is_running_worker(pending.expected_process_id, pending.expected_session_id)
-                    || workers.generation != pending.expected_worker_generation
-                {
+                let Some(peer) = workers
+                    .current_authenticated_receiver_worker()
+                    .filter(|worker| {
+                        worker.process_id == pending.expected_process_id
+                            && worker.session_id == pending.expected_session_id
+                            && worker.worker_generation == pending.expected_worker_generation
+                    })
+                else {
                     let pending = pending_presentation_key_install
                         .take()
                         .expect("pending install presence checked");
@@ -2632,7 +2965,7 @@ mod windows_service_app {
                         .reply_tx
                         .send(Err("control.presentation.worker_exited".to_owned()));
                     continue;
-                }
+                };
 
                 let pending = pending_presentation_key_install
                     .take()
@@ -2642,19 +2975,23 @@ mod windows_service_app {
                         // The existing pending authorized key-grant and Worker
                         // install ACK matched. Only an OS-authenticated current
                         // Worker incarnation can confirm telemetry ownership.
-                        if let Some(peer) = workers.current_authenticated_receiver_worker()
-                            && peer.worker_generation == pending.expected_worker_generation
+                        confirmed_presentation_worker_key = Some((pending.binding, peer));
+                        if let Err(error) = receiver_telemetry_runtime
+                            .confirm_key_installed(key_from_confirmed_grant(pending.binding), peer)
                         {
-                            if let Err(error) = receiver_telemetry_runtime.confirm_key_installed(
-                                key_from_confirmed_grant(pending.binding),
-                                peer,
-                            ) {
-                                eprintln!(
-                                    "ClassMesh Phase10 receiver key admission stayed disabled: {error:?}"
-                                );
+                            eprintln!(
+                                "ClassMesh Phase10 receiver key admission stayed disabled: {error:?}"
+                            );
+                        }
+                        if pending.reply_tx.send(Ok(pending.binding)).is_err() {
+                            confirmed_presentation_worker_key = None;
+                            receiver_telemetry_runtime
+                                .revoke_matching_key(key_from_confirmed_grant(pending.binding));
+                            if let Err(error) = workers.clear_presentation_key(pending.binding) {
+                                eprintln!("ClassMesh Service abandoned key clear failed: {error}");
+                                workers.fence_presentation_worker(peer);
                             }
                         }
-                        let _ = pending.reply_tx.send(Ok(pending.binding));
                     }
                     WorkerPresentationKeyInstallStatus::Rejected => {
                         let _ = pending
@@ -2665,6 +3002,16 @@ mod windows_service_app {
             }
 
             while let Ok(dispatch) = presentation_key_install_rx.try_recv() {
+                if dispatch.reply_tx.is_closed() {
+                    continue;
+                }
+                if InputAvailability::load(input_availability.as_ref()) != InputAvailability::Ready
+                {
+                    let _ = dispatch
+                        .reply_tx
+                        .send(Err("control.presentation.worker_unavailable".to_owned()));
+                    continue;
+                }
                 if pending_presentation_key_install.is_some() {
                     let _ = dispatch
                         .reply_tx
@@ -2674,6 +3021,7 @@ mod windows_service_app {
                 // Named-pipe writes can fail after partial delivery. Retire
                 // stale telemetry authority BEFORE attempting a new key
                 // install, not only after a successful write/Worker ACK.
+                confirmed_presentation_worker_key = None;
                 receiver_telemetry_runtime.key_install_started();
                 match workers.send_presentation_key_install(dispatch.install) {
                     Ok((process_id, session_id, binding)) => {
@@ -2694,46 +3042,6 @@ mod windows_service_app {
                 }
             }
 
-            if pending_presentation_multicast_start
-                .as_ref()
-                .is_some_and(|pending| pending.reply_tx.is_closed())
-            {
-                pending_presentation_multicast_start = None;
-            }
-
-            if pending_presentation_multicast_start
-                .as_ref()
-                .is_some_and(|pending| {
-                    !workers
-                        .is_running_worker(pending.expected_process_id, pending.expected_session_id)
-                })
-                && let Some(pending) = pending_presentation_multicast_start.take()
-            {
-                let _ = pending
-                    .reply_tx
-                    .send(Err("control.presentation.worker_exited".to_owned()));
-            }
-
-            if pending_presentation_unicast_start
-                .as_ref()
-                .is_some_and(|pending| pending.reply_tx.is_closed())
-            {
-                pending_presentation_unicast_start = None;
-            }
-
-            if pending_presentation_unicast_start
-                .as_ref()
-                .is_some_and(|pending| {
-                    !workers
-                        .is_running_worker(pending.expected_process_id, pending.expected_session_id)
-                })
-                && let Some(pending) = pending_presentation_unicast_start.take()
-            {
-                let _ = pending
-                    .reply_tx
-                    .send(Err("control.presentation.worker_exited".to_owned()));
-            }
-
             while let Ok(result) = worker_presentation_multicast_result_rx.try_recv() {
                 let Some(pending) = pending_presentation_multicast_start.as_ref() else {
                     eprintln!(
@@ -2747,91 +3055,45 @@ mod windows_service_app {
                     );
                     continue;
                 }
-                if !workers
-                    .is_running_worker(pending.expected_process_id, pending.expected_session_id)
-                    || workers.generation != pending.expected_worker_generation
-                {
-                    let pending = pending_presentation_multicast_start
-                        .take()
-                        .expect("pending multicast start presence checked");
-                    let _ = pending
-                        .reply_tx
-                        .send(Err("control.presentation.worker_exited".to_owned()));
+                let Some(peer) = workers
+                    .current_authenticated_receiver_worker()
+                    .filter(|worker| *worker == pending.committed.worker)
+                else {
+                    // The recovery path fences an IPC-disconnected incarnation
+                    // before any replacement start can be admitted.
                     continue;
-                }
+                };
 
                 let pending = pending_presentation_multicast_start
                     .take()
                     .expect("pending multicast start presence checked");
                 match result.status {
                     WorkerPresentationMulticastStartStatus::Started => {
-                        if let Some(peer) = workers.current_authenticated_receiver_worker()
-                            && peer.worker_generation == pending.expected_worker_generation
-                        {
-                            match receiver_telemetry_runtime.activate_correlated_start(
-                                multicast_start_identity(pending.start, peer, pending.key_binding),
-                                peer,
-                                multicast_ack(result),
-                            ) {
-                                Ok(binding) => {
-                                    if let Err(error) = workers.offer_receiver_telemetry(
-                                        binding,
-                                        &mut native_receiver_telemetry,
-                                    ) {
-                                        eprintln!(
-                                            "ClassMesh Phase10 multicast diagnostic pipe unavailable: {error}"
-                                        );
-                                    }
+                        match receiver_telemetry_runtime.activate_correlated_start(
+                            multicast_start_identity(pending.start, peer, pending.key_binding),
+                            peer,
+                            multicast_ack(result),
+                        ) {
+                            Ok(binding) => {
+                                if let Err(error) = workers.offer_receiver_telemetry(
+                                    binding,
+                                    &mut native_receiver_telemetry,
+                                ) {
+                                    eprintln!(
+                                        "ClassMesh Phase10 multicast diagnostic pipe unavailable: {error}"
+                                    );
                                 }
-                                Err(error) => eprintln!(
-                                    "ClassMesh Phase10 multicast receiver admission stayed disabled: {error:?}"
-                                ),
                             }
+                            Err(error) => eprintln!(
+                                "ClassMesh Phase10 multicast receiver admission stayed disabled: {error:?}"
+                            ),
                         }
-                        let _ = pending.reply_tx.send(Ok(()));
+                        pending.committed.reply(Ok(()));
                     }
                     WorkerPresentationMulticastStartStatus::Rejected => {
-                        let _ = pending
-                            .reply_tx
-                            .send(Err("control.presentation.worker_rejected".to_owned()));
-                    }
-                }
-            }
-
-            while let Ok(dispatch) = presentation_multicast_start_rx.try_recv() {
-                if pending_presentation_multicast_start.is_some()
-                    || pending_presentation_unicast_start.is_some()
-                {
-                    let _ = dispatch
-                        .reply_tx
-                        .send(Err("control.presentation.worker_busy".to_owned()));
-                    continue;
-                }
-                if !dispatch.commit.try_commit() {
-                    let _ = dispatch
-                        .reply_tx
-                        .send(Err("control.presentation.start_cancelled".to_owned()));
-                    continue;
-                }
-                match workers.send_presentation_multicast_start(dispatch.start) {
-                    Ok((process_id, session_id)) => {
-                        pending_presentation_multicast_start =
-                            Some(PendingPresentationMulticastStart {
-                                expected_process_id: process_id,
-                                expected_session_id: session_id,
-                                expected_worker_generation: workers.generation,
-                                key_binding: dispatch.key_binding,
-                                start: dispatch.start,
-                                reply_tx: dispatch.reply_tx,
-                            });
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "ClassMesh Service presentation-multicast dispatch failed: {error}"
-                        );
-                        let _ = dispatch
-                            .reply_tx
-                            .send(Err("control.presentation.worker_unavailable".to_owned()));
+                        pending
+                            .committed
+                            .reply(Err("control.presentation.worker_rejected".to_owned()));
                     }
                 }
             }
@@ -2849,82 +3111,166 @@ mod windows_service_app {
                     );
                     continue;
                 }
-                if !workers
-                    .is_running_worker(pending.expected_process_id, pending.expected_session_id)
-                    || workers.generation != pending.expected_worker_generation
-                {
-                    let pending = pending_presentation_unicast_start
-                        .take()
-                        .expect("pending unicast start presence checked");
-                    let _ = pending
-                        .reply_tx
-                        .send(Err("control.presentation.worker_exited".to_owned()));
+                let Some(peer) = workers
+                    .current_authenticated_receiver_worker()
+                    .filter(|worker| *worker == pending.committed.worker)
+                else {
+                    // The recovery path fences an IPC-disconnected incarnation
+                    // before any replacement start can be admitted.
                     continue;
-                }
+                };
 
                 let pending = pending_presentation_unicast_start
                     .take()
                     .expect("pending unicast start presence checked");
                 match result.status {
                     WorkerPresentationUnicastStartStatus::Started => {
-                        if let Some(peer) = workers.current_authenticated_receiver_worker()
-                            && peer.worker_generation == pending.expected_worker_generation
-                        {
-                            match receiver_telemetry_runtime.activate_correlated_start(
-                                unicast_start_identity(pending.start, peer, pending.key_binding),
-                                peer,
-                                unicast_ack(result),
-                            ) {
-                                Ok(binding) => {
-                                    if let Err(error) = workers.offer_receiver_telemetry(
-                                        binding,
-                                        &mut native_receiver_telemetry,
-                                    ) {
-                                        eprintln!(
-                                            "ClassMesh Phase10 unicast diagnostic pipe unavailable: {error}"
-                                        );
-                                    }
+                        match receiver_telemetry_runtime.activate_correlated_start(
+                            unicast_start_identity(pending.start, peer, pending.key_binding),
+                            peer,
+                            unicast_ack(result),
+                        ) {
+                            Ok(binding) => {
+                                if let Err(error) = workers.offer_receiver_telemetry(
+                                    binding,
+                                    &mut native_receiver_telemetry,
+                                ) {
+                                    eprintln!(
+                                        "ClassMesh Phase10 unicast diagnostic pipe unavailable: {error}"
+                                    );
                                 }
-                                Err(error) => eprintln!(
-                                    "ClassMesh Phase10 unicast receiver admission stayed disabled: {error:?}"
-                                ),
                             }
+                            Err(error) => eprintln!(
+                                "ClassMesh Phase10 unicast receiver admission stayed disabled: {error:?}"
+                            ),
                         }
-                        let _ = pending.reply_tx.send(Ok(()));
+                        pending.committed.reply(Ok(()));
                     }
                     WorkerPresentationUnicastStartStatus::Rejected => {
-                        let _ = pending
+                        pending
+                            .committed
+                            .reply(Err("control.presentation.worker_rejected".to_owned()));
+                    }
+                }
+            }
+
+            // A vanished caller is never a reason to free a committed slot.
+            // A live Worker with no terminal result is fenced before we fail it;
+            // the watchdog cannot relaunch until the owned process has exited.
+            if let Some(reason) =
+                pending_presentation_multicast_start
+                    .as_ref()
+                    .and_then(|pending| {
+                        pending.committed.fail_if_unresolved(
+                            workers.current_authenticated_receiver_worker(),
+                            Instant::now(),
+                            |worker| workers.fence_presentation_worker(worker),
+                        )
+                    })
+            {
+                receiver_telemetry_runtime.worker_changed();
+                pending_presentation_multicast_start
+                    .take()
+                    .expect("failure requires a pending start")
+                    .committed
+                    .reply(Err(reason.to_owned()));
+            }
+
+            if let Some(reason) = pending_presentation_unicast_start
+                .as_ref()
+                .and_then(|pending| {
+                    pending.committed.fail_if_unresolved(
+                        workers.current_authenticated_receiver_worker(),
+                        Instant::now(),
+                        |worker| workers.fence_presentation_worker(worker),
+                    )
+                })
+            {
+                receiver_telemetry_runtime.worker_changed();
+                pending_presentation_unicast_start
+                    .take()
+                    .expect("failure requires a pending start")
+                    .committed
+                    .reply(Err(reason.to_owned()));
+            }
+
+            while let Ok(dispatch) = presentation_multicast_start_rx.try_recv() {
+                if let Err(reason) = admit_presentation_start(
+                    pending_presentation_multicast_start.is_some()
+                        || pending_presentation_unicast_start.is_some(),
+                    &dispatch.commit,
+                    &dispatch.reply_tx,
+                ) {
+                    let _ = dispatch.reply_tx.send(Err(reason.to_owned()));
+                    continue;
+                }
+                let worker = match live_presentation_start_worker(
+                    confirmed_presentation_worker_key,
+                    dispatch.key_binding,
+                    workers.current_authenticated_receiver_worker(),
+                ) {
+                    Ok(worker) => worker,
+                    Err(reason) => {
+                        let _ = dispatch.reply_tx.send(Err(reason.to_owned()));
+                        continue;
+                    }
+                };
+                match workers.send_presentation_multicast_start(dispatch.start, worker) {
+                    Ok(()) => {
+                        pending_presentation_multicast_start =
+                            Some(PendingPresentationMulticastStart {
+                                key_binding: dispatch.key_binding,
+                                start: dispatch.start,
+                                committed: CommittedPresentationStart {
+                                    worker,
+                                    committed_at: Instant::now(),
+                                    reply_tx: dispatch.reply_tx,
+                                },
+                            });
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "ClassMesh Service presentation-multicast dispatch failed: {error}"
+                        );
+                        let _ = dispatch
                             .reply_tx
-                            .send(Err("control.presentation.worker_rejected".to_owned()));
+                            .send(Err("control.presentation.worker_unavailable".to_owned()));
                     }
                 }
             }
 
             while let Ok(dispatch) = presentation_unicast_start_rx.try_recv() {
-                if pending_presentation_multicast_start.is_some()
-                    || pending_presentation_unicast_start.is_some()
-                {
-                    let _ = dispatch
-                        .reply_tx
-                        .send(Err("control.presentation.worker_busy".to_owned()));
+                if let Err(reason) = admit_presentation_start(
+                    pending_presentation_multicast_start.is_some()
+                        || pending_presentation_unicast_start.is_some(),
+                    &dispatch.commit,
+                    &dispatch.reply_tx,
+                ) {
+                    let _ = dispatch.reply_tx.send(Err(reason.to_owned()));
                     continue;
                 }
-                if !dispatch.commit.try_commit() {
-                    let _ = dispatch
-                        .reply_tx
-                        .send(Err("control.presentation.start_cancelled".to_owned()));
-                    continue;
-                }
-                match workers.send_presentation_unicast_start(dispatch.start) {
-                    Ok((process_id, session_id)) => {
+                let worker = match live_presentation_start_worker(
+                    confirmed_presentation_worker_key,
+                    dispatch.key_binding,
+                    workers.current_authenticated_receiver_worker(),
+                ) {
+                    Ok(worker) => worker,
+                    Err(reason) => {
+                        let _ = dispatch.reply_tx.send(Err(reason.to_owned()));
+                        continue;
+                    }
+                };
+                match workers.send_presentation_unicast_start(dispatch.start, worker) {
+                    Ok(()) => {
                         pending_presentation_unicast_start =
                             Some(PendingPresentationUnicastStart {
-                                expected_process_id: process_id,
-                                expected_session_id: session_id,
-                                expected_worker_generation: workers.generation,
                                 key_binding: dispatch.key_binding,
                                 start: dispatch.start,
-                                reply_tx: dispatch.reply_tx,
+                                committed: CommittedPresentationStart {
+                                    worker,
+                                    committed_at: Instant::now(),
+                                    reply_tx: dispatch.reply_tx,
+                                },
                             });
                     }
                     Err(error) => {
@@ -3171,6 +3517,24 @@ mod windows_service_app {
 
             match event_rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(RuntimeEvent::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(RuntimeEvent::Sleep) => {
+                    let action = supervisor.suspend_for_sleep();
+                    handle_supervisor_action(
+                        action,
+                        &mut supervisor,
+                        &mut workers,
+                        input_availability.as_ref(),
+                    );
+                }
+                Ok(RuntimeEvent::Wake) => {
+                    let action = supervisor.resume_after_sleep();
+                    handle_supervisor_action(
+                        action,
+                        &mut supervisor,
+                        &mut workers,
+                        input_availability.as_ref(),
+                    );
+                }
                 Ok(RuntimeEvent::Session(event)) => {
                     let prior_worker = workers.current_authenticated_receiver_worker();
                     let action = supervisor.on_event(event);
@@ -3183,7 +3547,39 @@ mod windows_service_app {
                     if workers.current_authenticated_receiver_worker() != prior_worker {
                         // Session stop/replacement may run synchronously without
                         // producing a later WorkerManager::poll event.
+                        fail_pending_teacher_interaction_on_session_worker_change(
+                            &mut pending_teacher_interaction,
+                            true,
+                        );
+                        confirmed_presentation_worker_key = None;
                         receiver_telemetry_runtime.worker_changed();
+                        retire_presentation_on_worker_change(
+                            &mut pending_presentation_key_install,
+                            true,
+                            |pending| {
+                                let _ = pending
+                                    .reply_tx
+                                    .send(Err("control.presentation.worker_restarted".to_owned()));
+                            },
+                        );
+                        retire_presentation_on_worker_change(
+                            &mut pending_presentation_multicast_start,
+                            true,
+                            |pending| {
+                                pending
+                                    .committed
+                                    .reply(Err("control.presentation.worker_restarted".to_owned()))
+                            },
+                        );
+                        retire_presentation_on_worker_change(
+                            &mut pending_presentation_unicast_start,
+                            true,
+                            |pending| {
+                                pending
+                                    .committed
+                                    .reply(Err("control.presentation.worker_restarted".to_owned()))
+                            },
+                        );
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -3201,6 +3597,7 @@ mod windows_service_app {
                     event,
                 );
                 if !matches!(event, WorkerManagerEvent::None) {
+                    confirmed_presentation_worker_key = None;
                     receiver_telemetry_runtime.worker_changed();
                     if let Some(pending) = pending_presentation_key_install.take() {
                         let _ = pending
@@ -3208,14 +3605,14 @@ mod windows_service_app {
                             .send(Err("control.presentation.worker_restarted".to_owned()));
                     }
                     if let Some(pending) = pending_presentation_multicast_start.take() {
-                        let _ = pending
-                            .reply_tx
-                            .send(Err("control.presentation.worker_restarted".to_owned()));
+                        pending
+                            .committed
+                            .reply(Err("control.presentation.worker_restarted".to_owned()));
                     }
                     if let Some(pending) = pending_presentation_unicast_start.take() {
-                        let _ = pending
-                            .reply_tx
-                            .send(Err("control.presentation.worker_restarted".to_owned()));
+                        pending
+                            .committed
+                            .reply(Err("control.presentation.worker_restarted".to_owned()));
                     }
                 }
                 if matches!(event, WorkerManagerEvent::Running(_)) {
@@ -3224,7 +3621,12 @@ mod windows_service_app {
                     focused_clear_attempts = 0;
                     next_media_reconfigure_attempt = Instant::now();
                 }
-                handle_worker_event(event, &mut supervisor, input_availability.as_ref());
+                handle_worker_event(
+                    event,
+                    &mut supervisor,
+                    &mut workers,
+                    input_availability.as_ref(),
+                );
                 // Poll every 250ms from the Service's monotonic clock, even
                 // when no new Worker telemetry bytes are available. This
                 // does not activate a telemetry pipe or authorize a report.
@@ -3307,7 +3709,8 @@ mod windows_service_app {
             current_state: ServiceState::Running,
             controls_accepted: ServiceControlAccept::STOP
                 | ServiceControlAccept::SHUTDOWN
-                | ServiceControlAccept::SESSION_CHANGE,
+                | ServiceControlAccept::SESSION_CHANGE
+                | ServiceControlAccept::POWER_EVENT,
             exit_code: ServiceExitCode::Win32(0),
             checkpoint: 0,
             wait_hint: Duration::default(),
@@ -3398,7 +3801,7 @@ mod windows_service_app {
             SupervisorAction::LaunchWorker(session) => {
                 InputAvailability::Starting.store(input_availability);
                 let event = workers.launch(session);
-                handle_worker_event(event, supervisor, input_availability);
+                handle_worker_event(event, supervisor, workers, input_availability);
             }
             SupervisorAction::StopWorker(session) => {
                 InputAvailability::Unavailable.store(input_availability);
@@ -3406,8 +3809,7 @@ mod windows_service_app {
                 supervisor.mark_worker_stopped(session);
             }
             SupervisorAction::SuspendMedia(session) => {
-                InputAvailability::Suspended.store(input_availability);
-                let _ = workers.send_control(session, IpcControlCommand::SuspendMedia);
+                suspend_worker_media(session, workers, input_availability);
             }
             SupervisorAction::ResumeMedia(session) => {
                 let resumed = workers
@@ -3416,6 +3818,11 @@ mod windows_service_app {
                 let availability = if resumed {
                     InputAvailability::Ready
                 } else {
+                    if let Some(worker) = workers.current_authenticated_receiver_worker()
+                        && worker.session_id == session.0
+                    {
+                        workers.fence_presentation_worker(worker);
+                    }
                     InputAvailability::Unavailable
                 };
                 availability.store(input_availability);
@@ -3427,8 +3834,50 @@ mod windows_service_app {
                 InputAvailability::Starting.store(input_availability);
                 workers.stop(old_session);
                 let event = workers.launch(new_session);
-                handle_worker_event(event, supervisor, input_availability);
+                handle_worker_event(event, supervisor, workers, input_availability);
             }
+        }
+    }
+
+    // A synchronous session transition can revoke the Worker without a poll event.
+    // Retire presentation operations on that same transition, not 250ms later.
+    // Exact-match revocation must not cancel a newer grant for the same stream.
+    fn retire_matching_pending<T>(
+        pending: &mut Option<T>,
+        matches: impl FnOnce(&T) -> bool,
+        cancel: impl FnOnce(T),
+    ) {
+        if pending.as_ref().is_some_and(matches)
+            && let Some(operation) = pending.take()
+        {
+            cancel(operation);
+        }
+    }
+
+    fn retire_presentation_on_worker_change<T>(
+        pending: &mut Option<T>,
+        worker_changed: bool,
+        cancel: impl FnOnce(T),
+    ) {
+        if worker_changed && let Some(operation) = pending.take() {
+            cancel(operation);
+        }
+    }
+
+    // A synchronous Session stop/replacement can revoke the authenticated Worker
+    // without a subsequent WorkerManager poll event. Retire its outstanding ACK
+    // before any result from the former Worker can be routed.
+    fn fail_pending_teacher_interaction_on_session_worker_change(
+        pending: &mut Option<PendingTeacherInteraction>,
+        worker_changed: bool,
+    ) {
+        if !worker_changed {
+            return;
+        }
+        if let Some(pending) = pending.take() {
+            let _ = pending
+                .reply_tx
+                .try_send(TeacherInteractionDispatchOutcome::WorkerUnavailable);
         }
     }
 
@@ -3442,19 +3891,44 @@ mod windows_service_app {
         if let Some(pending) = pending.take() {
             let _ = pending
                 .reply_tx
-                .send(TeacherInteractionDispatchOutcome::WorkerUnavailable);
+                .try_send(TeacherInteractionDispatchOutcome::WorkerUnavailable);
+        }
+    }
+
+    fn suspend_worker_media(
+        session: SessionId,
+        workers: &mut WorkerManager,
+        input_availability: &AtomicU8,
+    ) {
+        InputAvailability::Suspended.store(input_availability);
+        workers.capabilities.retire_media();
+        if workers
+            .send_control(session, IpcControlCommand::SuspendMedia)
+            .is_err()
+            && let Some(worker) = workers.current_authenticated_receiver_worker()
+            && worker.session_id == session.0
+        {
+            workers.fence_presentation_worker(worker);
         }
     }
 
     fn handle_worker_event(
         event: WorkerManagerEvent,
         supervisor: &mut SessionSupervisor,
+        workers: &mut WorkerManager,
         input_availability: &AtomicU8,
     ) {
         match event {
             WorkerManagerEvent::Running(session) => {
-                supervisor.mark_worker_running(session);
-                InputAvailability::Ready.store(input_availability);
+                if supervisor.mark_worker_running(session)
+                    == SupervisorAction::SuspendMedia(session)
+                {
+                    suspend_worker_media(session, workers, input_availability);
+                } else if supervisor.worker_state()
+                    == classmesh_windows_runtime::WorkerState::Running(session)
+                {
+                    InputAvailability::Ready.store(input_availability);
+                }
             }
             WorkerManagerEvent::RestartScheduled(session) => {
                 InputAvailability::Starting.store(input_availability);
@@ -3571,7 +4045,7 @@ mod windows_service_app {
 
         #[test]
         fn pending_teacher_interaction_requires_exact_action_kind() {
-            let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(2);
             let pending = PendingTeacherInteraction {
                 expected_process_id: 42,
                 expected_session_id: 7,
@@ -3579,6 +4053,7 @@ mod windows_service_app {
                 request_id: 44,
                 expected_kind: TeacherInteractionKind::Message,
                 reply_tx,
+                accepted_seen: false,
             };
             let exact = WorkerTeacherInteractionResult {
                 process_id: 42,
@@ -3600,8 +4075,11 @@ mod windows_service_app {
         }
 
         #[test]
-        fn worker_change_fails_pending_teacher_interaction_instead_of_hanging() {
-            let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        fn teacher_progress_keeps_exact_pending_after_accepted_then_relays_completed() {
+            use classmesh_protocol::control_wire::{
+                TeacherInteractionResult, TeacherInteractionState,
+            };
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(2);
             let mut pending = Some(PendingTeacherInteraction {
                 expected_process_id: 42,
                 expected_session_id: 7,
@@ -3609,6 +4087,102 @@ mod windows_service_app {
                 request_id: 44,
                 expected_kind: TeacherInteractionKind::Message,
                 reply_tx,
+                accepted_seen: false,
+            });
+            let worker = |state| WorkerTeacherInteractionResult {
+                process_id: 42,
+                session_id: 7,
+                control_session_id: 77,
+                request_id: 44,
+                result: TeacherInteractionResult {
+                    kind: TeacherInteractionKind::Message as i32,
+                    state: state as i32,
+                    diagnostic: String::new(),
+                },
+            };
+            route_worker_teacher_result(&mut pending, worker(TeacherInteractionState::Accepted));
+            assert!(
+                pending.is_some(),
+                "Accepted is interim; do not consume pending request"
+            );
+            assert!(
+                matches!(reply_rx.try_recv(), Ok(TeacherInteractionDispatchOutcome::Result(result)) if result.state == TeacherInteractionState::Accepted as i32)
+            );
+            route_worker_teacher_result(&mut pending, worker(TeacherInteractionState::Accepted));
+            assert!(
+                matches!(
+                    reply_rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ),
+                "duplicate Accepted must not become a second UI ACK"
+            );
+            let mut wrong = worker(TeacherInteractionState::Completed);
+            wrong.request_id = 45;
+            route_worker_teacher_result(&mut pending, wrong);
+            assert!(pending.is_some());
+            assert!(
+                matches!(
+                    reply_rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ),
+                "wrong request cannot complete a message"
+            );
+            route_worker_teacher_result(&mut pending, worker(TeacherInteractionState::Completed));
+            assert!(
+                pending.is_none(),
+                "Completed is terminal and retires request"
+            );
+            assert!(
+                matches!(reply_rx.try_recv(), Ok(TeacherInteractionDispatchOutcome::Result(result)) if result.state == TeacherInteractionState::Completed as i32)
+            );
+        }
+
+        #[test]
+        fn teacher_progress_worker_failure_is_terminal_without_forged_completion() {
+            use classmesh_protocol::control_wire::{
+                TeacherInteractionResult, TeacherInteractionState,
+            };
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(2);
+            let mut pending = Some(PendingTeacherInteraction {
+                expected_process_id: 42,
+                expected_session_id: 7,
+                control_session_id: 77,
+                request_id: 44,
+                expected_kind: TeacherInteractionKind::Message,
+                reply_tx,
+                accepted_seen: false,
+            });
+            route_worker_teacher_result(
+                &mut pending,
+                WorkerTeacherInteractionResult {
+                    process_id: 42,
+                    session_id: 7,
+                    control_session_id: 77,
+                    request_id: 44,
+                    result: TeacherInteractionResult {
+                        kind: TeacherInteractionKind::Message as i32,
+                        state: TeacherInteractionState::Rejected as i32,
+                        diagnostic: "worker.rejected".to_owned(),
+                    },
+                },
+            );
+            assert!(pending.is_none());
+            assert!(
+                matches!(reply_rx.try_recv(), Ok(TeacherInteractionDispatchOutcome::Result(result)) if result.state == TeacherInteractionState::Rejected as i32)
+            );
+        }
+
+        #[test]
+        fn worker_change_fails_pending_teacher_interaction_instead_of_hanging() {
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(2);
+            let mut pending = Some(PendingTeacherInteraction {
+                expected_process_id: 42,
+                expected_session_id: 7,
+                control_session_id: 77,
+                request_id: 44,
+                expected_kind: TeacherInteractionKind::Message,
+                reply_tx,
+                accepted_seen: false,
             });
 
             fail_pending_teacher_interaction_on_worker_change(
@@ -3624,8 +4198,53 @@ mod windows_service_app {
         }
 
         #[test]
-        fn no_worker_change_keeps_pending_teacher_interaction() {
-            let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        fn clear_matching_pending_install_retires_ack_before_late_completion() {
+            let mut pending = Some((11_u8, "install"));
+            let mut cancelled = Vec::new();
+            retire_matching_pending(&mut pending, |p| p.0 == 11, |p| cancelled.push(p));
+            assert!(pending.is_none());
+            assert_eq!(cancelled, vec![(11, "install")]);
+            // No pending slot remains for a late Installed result to complete.
+            assert!(pending.take().is_none());
+        }
+
+        #[test]
+        fn clear_stale_grant_preserves_new_pending_install() {
+            let mut pending = Some((12_u8, "new grant"));
+            retire_matching_pending(
+                &mut pending,
+                |p| p.0 == 11,
+                |_| panic!("wrong grant revoked"),
+            );
+            assert_eq!(pending, Some((12, "new grant")));
+        }
+
+        #[test]
+        fn synchronous_session_revocation_retires_all_presentation_operations() {
+            let mut key_install = Some(1_u8);
+            let mut multicast = Some(2_u8);
+            let mut unicast = Some(3_u8);
+            let mut cancelled = Vec::new();
+            retire_presentation_on_worker_change(&mut key_install, true, |id| cancelled.push(id));
+            retire_presentation_on_worker_change(&mut multicast, true, |id| cancelled.push(id));
+            retire_presentation_on_worker_change(&mut unicast, true, |id| cancelled.push(id));
+            assert_eq!(cancelled, vec![1, 2, 3]);
+            assert!(key_install.is_none() && multicast.is_none() && unicast.is_none());
+        }
+
+        #[test]
+        fn unchanged_session_keeps_presentation_operations_pending() {
+            let mut pending = Some(7_u8);
+            retire_presentation_on_worker_change(&mut pending, false, |_| panic!("cancelled"));
+            assert_eq!(pending, Some(7));
+        }
+
+        #[test]
+        fn synchronous_session_worker_revocation_retires_ack_and_rejects_late_completion() {
+            use classmesh_protocol::control_wire::{
+                TeacherInteractionResult, TeacherInteractionState,
+            };
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(2);
             let mut pending = Some(PendingTeacherInteraction {
                 expected_process_id: 42,
                 expected_session_id: 7,
@@ -3633,6 +4252,68 @@ mod windows_service_app {
                 request_id: 44,
                 expected_kind: TeacherInteractionKind::Message,
                 reply_tx,
+                accepted_seen: false,
+            });
+            // Session supervisor synchronously stops/replaces the Worker. Poll
+            // may return None afterwards, so revocation must be immediate.
+            fail_pending_teacher_interaction_on_session_worker_change(&mut pending, true);
+            assert!(pending.is_none());
+            assert_eq!(
+                reply_rx.try_recv(),
+                Ok(TeacherInteractionDispatchOutcome::WorkerUnavailable)
+            );
+            route_worker_teacher_result(
+                &mut pending,
+                WorkerTeacherInteractionResult {
+                    process_id: 42,
+                    session_id: 7,
+                    control_session_id: 77,
+                    request_id: 44,
+                    result: TeacherInteractionResult {
+                        kind: TeacherInteractionKind::Message as i32,
+                        state: TeacherInteractionState::Completed as i32,
+                        diagnostic: String::new(),
+                    },
+                },
+            );
+            assert!(pending.is_none());
+            assert!(matches!(
+                reply_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ));
+        }
+
+        #[test]
+        fn unchanged_session_worker_preserves_outstanding_teacher_ack() {
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(2);
+            let mut pending = Some(PendingTeacherInteraction {
+                expected_process_id: 42,
+                expected_session_id: 7,
+                control_session_id: 77,
+                request_id: 44,
+                expected_kind: TeacherInteractionKind::Message,
+                reply_tx,
+                accepted_seen: false,
+            });
+            fail_pending_teacher_interaction_on_session_worker_change(&mut pending, false);
+            assert!(pending.is_some());
+            assert!(matches!(
+                reply_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        }
+
+        #[test]
+        fn no_worker_change_keeps_pending_teacher_interaction() {
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(2);
+            let mut pending = Some(PendingTeacherInteraction {
+                expected_process_id: 42,
+                expected_session_id: 7,
+                control_session_id: 77,
+                request_id: 44,
+                expected_kind: TeacherInteractionKind::Message,
+                reply_tx,
+                accepted_seen: false,
             });
 
             fail_pending_teacher_interaction_on_worker_change(
@@ -3643,7 +4324,7 @@ mod windows_service_app {
             assert!(pending.is_some());
             assert!(matches!(
                 reply_rx.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
             ));
         }
 
@@ -3733,9 +4414,6 @@ mod windows_service_app {
             let start = multicast_start();
             let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
             let pending = PendingPresentationMulticastStart {
-                expected_process_id: 42,
-                expected_session_id: 7,
-                expected_worker_generation: 2,
                 key_binding: PresentationKeyInstallBinding {
                     control_session_id: start.control_session_id,
                     request_id: 999,
@@ -3744,7 +4422,7 @@ mod windows_service_app {
                     epoch: 77,
                 },
                 start,
-                reply_tx,
+                committed: committed_start(reply_tx),
             };
             let exact = WorkerPresentationMulticastStartResult {
                 process_id: 42,
@@ -3778,13 +4456,123 @@ mod windows_service_app {
         }
 
         #[test]
+        fn presentation_committed_start_without_terminal_result_requests_worker_recovery() {
+            let just_before_deadline =
+                PRESENTATION_WORKER_TERMINAL_TIMEOUT - Duration::from_millis(1);
+            assert_eq!(presentation_start_failure(true, just_before_deadline), None);
+            assert_eq!(
+                presentation_start_failure(true, PRESENTATION_WORKER_TERMINAL_TIMEOUT),
+                Some("control.presentation.worker_start_unresponsive")
+            );
+            assert_eq!(
+                presentation_start_failure(false, Duration::ZERO),
+                Some("control.presentation.worker_exited")
+            );
+        }
+
+        fn committed_start(
+            reply_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+        ) -> CommittedPresentationStart {
+            CommittedPresentationStart {
+                worker: ReceiverTelemetryCurrentWorker {
+                    process_id: 42,
+                    session_id: 7,
+                    worker_generation: 2,
+                },
+                committed_at: Instant::now(),
+                reply_tx,
+            }
+        }
+
+        #[test]
+        fn presentation_dispatch_rejects_abandoned_queued_and_overlapping_starts() {
+            let commit = MediaStartCommit::pending();
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            assert_eq!(
+                admit_presentation_start(true, &commit, &reply_tx),
+                Err("control.presentation.worker_busy")
+            );
+            drop(reply_rx);
+            assert_eq!(
+                admit_presentation_start(false, &commit, &reply_tx),
+                Err("control.presentation.start_cancelled")
+            );
+            assert!(commit.try_commit(), "dispatch must not have committed");
+        }
+
+        #[test]
+        fn presentation_dispatch_rejects_cleared_replaced_and_old_incarnation_keys() {
+            let worker = committed_start(tokio::sync::oneshot::channel().0).worker;
+            let key = PresentationKeyInstallBinding {
+                control_session_id: 77,
+                request_id: 99,
+                presentation_id: 55,
+                stream_id: 7,
+                epoch: 8,
+            };
+            let current = Some(worker);
+            assert_eq!(
+                live_presentation_start_worker(Some((key, worker)), key, current),
+                Ok(worker)
+            );
+            assert_eq!(
+                live_presentation_start_worker(None, key, current),
+                Err("control.presentation.worker_key_not_installed")
+            );
+            let replaced = PresentationKeyInstallBinding {
+                epoch: key.epoch + 1,
+                ..key
+            };
+            assert_eq!(
+                live_presentation_start_worker(Some((replaced, worker)), key, current),
+                Err("control.presentation.worker_key_not_installed")
+            );
+            let new_worker = ReceiverTelemetryCurrentWorker {
+                worker_generation: worker.worker_generation + 1,
+                ..worker
+            };
+            assert_eq!(
+                live_presentation_start_worker(Some((key, worker)), key, Some(new_worker)),
+                Err("control.presentation.worker_key_not_installed")
+            );
+        }
+
+        #[test]
+        fn presentation_committed_slot_survives_reply_close_and_fences_missing_terminal() {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let pending = committed_start(reply_tx);
+            drop(reply_rx);
+            let worker = pending.worker;
+            let now = pending.committed_at;
+            assert_eq!(
+                pending.fail_if_unresolved(Some(worker), now, |_| panic!("healthy Worker")),
+                None
+            );
+
+            let mut fenced = None;
+            assert_eq!(
+                pending.fail_if_unresolved(
+                    Some(worker),
+                    now + PRESENTATION_WORKER_TERMINAL_TIMEOUT,
+                    |old| fenced = Some(old)
+                ),
+                Some("control.presentation.worker_start_unresponsive")
+            );
+            assert_eq!(fenced, Some(worker));
+
+            fenced = None;
+            assert_eq!(
+                pending.fail_if_unresolved(None, now, |old| fenced = Some(old)),
+                Some("control.presentation.worker_exited")
+            );
+            assert_eq!(fenced, Some(worker));
+        }
+
+        #[test]
         fn pending_multicast_start_is_invalidated_by_exact_key_lifecycle_binding() {
             let start = multicast_start();
             let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
             let pending = PendingPresentationMulticastStart {
-                expected_process_id: 42,
-                expected_session_id: 7,
-                expected_worker_generation: 2,
                 key_binding: PresentationKeyInstallBinding {
                     control_session_id: start.control_session_id,
                     request_id: 999,
@@ -3793,7 +4581,7 @@ mod windows_service_app {
                     epoch: 77,
                 },
                 start,
-                reply_tx,
+                committed: committed_start(reply_tx),
             };
             let exact_media_binding = PresentationKeyInstallBinding {
                 control_session_id: start.control_session_id,
@@ -3855,12 +4643,9 @@ mod windows_service_app {
             };
             let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
             let pending = PendingPresentationUnicastStart {
-                expected_process_id: 42,
-                expected_session_id: 7,
-                expected_worker_generation: 2,
                 start,
                 key_binding,
-                reply_tx,
+                committed: committed_start(reply_tx),
             };
             assert!(pending.matches_key_binding(key_binding));
             assert!(!pending.matches_key_binding(PresentationKeyInstallBinding {
@@ -3972,4 +4757,101 @@ fn main() -> windows_service::Result<()> {
 #[cfg(not(windows))]
 fn main() {
     eprintln!("classmesh-service is supported only on Windows");
+}
+
+// Never replace an owned Worker handle: doing so would orphan its process and IPC.
+#[cfg(any(windows, test))]
+fn worker_launch_slot_available(process_present: bool, pipe_present: bool) -> bool {
+    !process_present && !pipe_present
+}
+
+#[cfg(test)]
+mod worker_probe_tests {
+    #[test]
+    fn launch_refuses_live_or_orphaned_worker_resources() {
+        assert!(super::worker_launch_slot_available(false, false));
+        assert!(!super::worker_launch_slot_available(true, false));
+        assert!(!super::worker_launch_slot_available(false, true));
+        assert!(!super::worker_launch_slot_available(true, true));
+    }
+
+    #[test]
+    fn stop_retains_process_handle_until_exit_is_observed() {
+        assert!(!super::worker_stop_may_release_handle(Ok::<bool, &str>(
+            true
+        )));
+        assert!(!super::worker_stop_may_release_handle(Err::<bool, &str>(
+            "access denied"
+        )));
+        assert!(super::worker_stop_may_release_handle(Ok::<bool, &str>(
+            false
+        )));
+    }
+
+    #[test]
+    fn failed_launch_retains_process_when_exit_is_unconfirmed() {
+        assert!(super::worker_failed_launch_must_retain(Ok::<bool, &str>(
+            true
+        )));
+        assert!(super::worker_failed_launch_must_retain(Err::<bool, &str>(
+            "denied"
+        )));
+        assert!(!super::worker_failed_launch_must_retain(Ok::<bool, &str>(
+            false
+        )));
+    }
+
+    #[test]
+    fn orphaned_ipc_is_revoked_without_a_worker_handle() {
+        assert!(super::orphaned_ipc_requires_cleanup(false));
+        assert!(!super::orphaned_ipc_requires_cleanup(true));
+    }
+
+    #[test]
+    fn stopping_without_process_revokes_orphan_but_preserves_other_session() {
+        assert!(super::stop_requires_orphan_cleanup(None));
+        assert!(!super::stop_requires_orphan_cleanup(Some(2)));
+        assert!(!super::stop_requires_orphan_cleanup(Some(1)));
+    }
+
+    #[test]
+    fn worker_poll_keeps_handle_until_os_confirms_exit_after_probe_failure() {
+        // A failed liveness query does not prove the child terminated.
+        // Releasing its handle would make a second Worker launch possible.
+        assert!(!super::worker_poll_exit_confirmed(
+            Err::<bool, &str>("access denied"),
+            None,
+        ));
+        assert!(!super::worker_poll_exit_confirmed(
+            Err::<bool, &str>("access denied"),
+            Some(Ok(true)),
+        ));
+        assert!(!super::worker_poll_exit_confirmed(
+            Err::<bool, &str>("access denied"),
+            Some(Err("recheck denied")),
+        ));
+        assert!(super::worker_poll_exit_confirmed(
+            Err::<bool, &str>("access denied"),
+            Some(Ok(false)),
+        ));
+        assert!(super::worker_poll_exit_confirmed(
+            Ok::<bool, &str>(false),
+            None,
+        ));
+        assert!(!super::worker_poll_exit_confirmed(
+            Ok::<bool, &str>(true),
+            None,
+        ));
+    }
+
+    #[test]
+    fn liveness_probe_failure_is_fail_closed() {
+        assert!(super::worker_probe_requires_recovery(Err("access denied")));
+        assert!(super::worker_probe_requires_recovery(Ok::<bool, &str>(
+            false
+        )));
+        assert!(!super::worker_probe_requires_recovery(Ok::<bool, &str>(
+            true
+        )));
+    }
 }
