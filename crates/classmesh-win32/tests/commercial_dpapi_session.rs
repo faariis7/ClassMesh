@@ -327,3 +327,106 @@ fn native_dpapi_coherent_retained_record_rejects_mixed_generation_and_clock() {
         LocalDecision::Allow
     );
 }
+
+#[test]
+fn native_prepared_update_is_not_authoritative_until_exact_reference_changes() {
+    use classmesh_security::{
+        commercial_protected_reference::{CommitReadback, classify_test_commit_readback},
+        commercial_retained_state::{
+            TestRetainedSession, TestRetainedTimeAdvance, encode_test_retained_state,
+            prepare_test_retained_update,
+        },
+    };
+    use classmesh_win32::commercial_dpapi::evaluate_test_dpapi_retained_session;
+    let v = fixture();
+    let key = key(&v);
+    let kid = v["kid"].as_str().unwrap();
+    let old = token(&v, "initial");
+    let next = token(&v, "renewed");
+    let cp = checkpoint(&old, kid, &key);
+    let clock = time(SCOPE).observe(BOOT, 101000).unwrap();
+    let record = encode_test_retained_state(2, &old, &cp, &clock, identity()).unwrap();
+    let cipher = protect_test_checkpoint(SCOPE, &record).unwrap();
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, &cipher).unwrap();
+    let primary = BlobSlot {
+        generation: 2,
+        bytes: &cipher,
+    };
+    let e = TestRetainedSession {
+        identity: identity(),
+        grant_kid: kid,
+        grant_key: &key,
+        reference: Some(&reference),
+        primary: Some(primary),
+        staged: None,
+        boot: BOOT,
+        tick_ms: 101000,
+    };
+    let prepared =
+        prepare_test_retained_update(e, &next, TestRetainedTimeAdvance::Observe, |s, b| {
+            unprotect_test_checkpoint(s, b).ok()
+        })
+        .unwrap();
+    let staged_cipher = protect_test_checkpoint(SCOPE, prepared.plaintext()).unwrap();
+    let staged = BlobSlot {
+        generation: prepared.generation(),
+        bytes: &staged_cipher,
+    };
+    let candidate =
+        ProtectedReference::for_candidate(SCOPE, staged.generation, staged.bytes).unwrap();
+    assert_eq!(
+        classify_test_commit_readback(
+            SCOPE,
+            &reference,
+            &candidate,
+            Some(&reference),
+            Some(primary),
+            Some(staged)
+        ),
+        Ok(CommitReadback::PreviousVisible)
+    );
+    assert_eq!(
+        classify_test_commit_readback(
+            SCOPE,
+            &reference,
+            &candidate,
+            Some(&candidate),
+            Some(primary),
+            Some(staged)
+        ),
+        Ok(CommitReadback::CandidateVisible)
+    );
+    assert!(
+        classify_test_commit_readback(
+            SCOPE,
+            &reference,
+            &candidate,
+            Some(&candidate),
+            Some(primary),
+            None
+        )
+        .is_err()
+    );
+    // After the original grant expires, the staged renewal must not be used
+    // until the independent reference changes to the candidate.
+    let later = 1000 + 86_401_000;
+    let start =
+        |e| evaluate_test_dpapi_retained_session(LocalDecision::Allow, SessionIntent::StartNew, e);
+    assert_eq!(
+        start(TestRetainedSession {
+            staged: Some(staged),
+            tick_ms: later,
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    assert_eq!(
+        start(TestRetainedSession {
+            reference: Some(&candidate),
+            staged: Some(staged),
+            tick_ms: later,
+            ..e
+        }),
+        LocalDecision::Allow
+    );
+}

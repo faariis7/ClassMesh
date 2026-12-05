@@ -350,3 +350,334 @@ fn canonical_single_field_mutations_and_mixed_generation_are_denied() {
     );
     assert_eq!(calls, 1);
 }
+
+#[test]
+fn prepared_update_uses_committed_record_and_adjacent_generation_without_mutation() {
+    use classmesh_security::commercial_retained_state::{
+        TestRetainedTimeAdvance, prepare_test_retained_update,
+    };
+    let v = fixture();
+    let key = key(&v);
+    let kid = v["kid"].as_str().unwrap();
+    let old = token(&v, "initial");
+    let next = token(&v, "renewed");
+    let cp = checkpoint(&old, kid, &key);
+    let clock = time(SCOPE).observe(BOOT, 101000).unwrap();
+    let bytes = encode_test_retained_state(2, &old, &cp, &clock, identity()).unwrap();
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, &bytes).unwrap();
+    let slot = BlobSlot {
+        generation: 2,
+        bytes: &bytes,
+    };
+    let e = TestRetainedSession {
+        identity: identity(),
+        grant_kid: kid,
+        grant_key: &key,
+        reference: Some(&reference),
+        primary: Some(slot),
+        staged: None,
+        boot: BOOT,
+        tick_ms: 101000,
+    };
+    let observation = TestRetainedTimeAdvance::Observe;
+    let decode = |_: &str, b: &[u8]| Some(Zeroizing::new(b.to_vec()));
+    let updated = prepare_test_retained_update(e, &next, observation, decode).unwrap();
+    assert_eq!(updated.generation(), 3);
+    let candidate = ProtectedReference::for_candidate(SCOPE, 3, updated.plaintext()).unwrap();
+    let future = BlobSlot {
+        generation: 3,
+        bytes: updated.plaintext(),
+    };
+    let start = |e| {
+        evaluate_test_retained_session(LocalDecision::Allow, SessionIntent::StartNew, e, decode)
+    };
+    assert_eq!(
+        start(TestRetainedSession {
+            staged: Some(future),
+            ..e
+        }),
+        LocalDecision::Allow
+    );
+    assert_eq!(
+        start(TestRetainedSession {
+            reference: Some(&candidate),
+            primary: None,
+            staged: Some(future),
+            ..e
+        }),
+        LocalDecision::Allow
+    );
+    assert_eq!(
+        start(TestRetainedSession {
+            reference: Some(&candidate),
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+    let e_new = TestRetainedSession {
+        reference: Some(&candidate),
+        primary: Some(future),
+        ..e
+    };
+    assert!(prepare_test_retained_update(e_new, &old, observation, decode).is_err());
+    assert!(
+        prepare_test_retained_update(
+            TestRetainedSession {
+                tick_ms: 100999,
+                ..e
+            },
+            &next,
+            observation,
+            decode
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_test_retained_update(
+            TestRetainedSession {
+                reference: None,
+                ..e
+            },
+            &next,
+            observation,
+            |_, _| panic!("no reference")
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_test_retained_update(
+            TestRetainedSession { primary: None, ..e },
+            &next,
+            observation,
+            |_, _| panic!("no exact bytes")
+        )
+        .is_err()
+    );
+    let mut calls = 0;
+    assert!(
+        prepare_test_retained_update(
+            TestRetainedSession {
+                staged: Some(slot),
+                ..e
+            },
+            &next,
+            observation,
+            |_, _| {
+                calls += 1;
+                None
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(calls, 1);
+    let time_only = prepare_test_retained_update(
+        TestRetainedSession {
+            tick_ms: 102000,
+            ..e
+        },
+        &old,
+        observation,
+        decode,
+    )
+    .unwrap();
+    let time_ref = ProtectedReference::for_candidate(SCOPE, 3, time_only.plaintext()).unwrap();
+    let time_slot = BlobSlot {
+        generation: 3,
+        bytes: time_only.plaintext(),
+    };
+    assert_eq!(
+        start(TestRetainedSession {
+            reference: Some(&time_ref),
+            primary: Some(time_slot),
+            tick_ms: 101999,
+            ..e
+        }),
+        LocalDecision::Deny
+    );
+}
+
+#[test]
+fn prepared_refresh_requires_signed_fresh_anchor_bound_to_current_context() {
+    use classmesh_security::commercial_retained_state::{
+        TestRetainedTimeAdvance, prepare_test_retained_update,
+    };
+    let v = fixture();
+    let key = key(&v);
+    let kid = v["kid"].as_str().unwrap();
+    let old = token(&v, "initial");
+    let next = token(&v, "renewed");
+    let cp = checkpoint(&old, kid, &key);
+    let clock = time(SCOPE).observe(BOOT, 101000).unwrap();
+    let bytes = encode_test_retained_state(2, &old, &cp, &clock, identity()).unwrap();
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, &bytes).unwrap();
+    let slot = BlobSlot {
+        generation: 2,
+        bytes: &bytes,
+    };
+    let new_boot = "33333333-3333-4333-8333-333333333333";
+    let new_challenge = "44444444-4444-4444-8444-444444444444";
+    let e = TestRetainedSession {
+        identity: identity(),
+        grant_kid: kid,
+        grant_key: &key,
+        reference: Some(&reference),
+        primary: Some(slot),
+        staged: None,
+        boot: new_boot,
+        tick_ms: 1000,
+    };
+    let rng = SystemRandom::new();
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let signer =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), &rng).unwrap();
+    let time_kid = "test-time-refresh";
+    let signed = |challenge: &str, seconds: u64| {
+        let h = json!({"alg":"ES256","kid":time_kid,"typ":"classmesh-test-time-anchor+jwt"});
+        let p = format!(
+            r#"{{"environment":"testing","deviceId":"{SCOPE}","challenge":"{challenge}","serverTime":{seconds}}}"#
+        );
+        let unsigned = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(h.to_string()),
+            URL_SAFE_NO_PAD.encode(p)
+        );
+        format!(
+            "{}.{}",
+            unsigned,
+            URL_SAFE_NO_PAD.encode(signer.sign(&rng, unsigned.as_bytes()).unwrap().as_ref())
+        )
+    };
+    let anchor = signed(new_challenge, NOW + 101);
+    let stale = signed(new_challenge, NOW + 99);
+    let replay = signed(CHALLENGE, NOW + 101);
+    let request = TimeRequest {
+        device: SCOPE,
+        challenge: new_challenge,
+        boot: new_boot,
+        sent_ms: 1000,
+        received_ms: 1000,
+    };
+    let decode = |_: &str, b: &[u8]| Some(Zeroizing::new(b.to_vec()));
+    let update = |tok, request| {
+        prepare_test_retained_update(
+            e,
+            &next,
+            TestRetainedTimeAdvance::Refresh {
+                token: tok,
+                kid: time_kid,
+                key: signer.public_key().as_ref(),
+                request,
+            },
+            decode,
+        )
+    };
+    assert!(
+        prepare_test_retained_update(e, &next, TestRetainedTimeAdvance::Observe, decode).is_err()
+    );
+    let candidate = update(&anchor, request).unwrap();
+    assert_eq!(candidate.generation(), 3);
+    assert!(update(&stale, request).is_err());
+    assert!(
+        update(
+            &replay,
+            TimeRequest {
+                challenge: CHALLENGE,
+                ..request
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        update(
+            &anchor,
+            TimeRequest {
+                boot: BOOT,
+                ..request
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        update(
+            &anchor,
+            TimeRequest {
+                device: "other-device",
+                ..request
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        update(
+            &anchor,
+            TimeRequest {
+                received_ms: 1001,
+                ..request
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_test_retained_update(
+            e,
+            &next,
+            TestRetainedTimeAdvance::Refresh {
+                token: &anchor,
+                kid: time_kid,
+                key: &[0; 65],
+                request
+            },
+            decode
+        )
+        .is_err()
+    );
+    let candidate_ref = ProtectedReference::for_candidate(SCOPE, 3, candidate.plaintext()).unwrap();
+    let current = TestRetainedSession {
+        reference: Some(&candidate_ref),
+        primary: Some(BlobSlot {
+            generation: 3,
+            bytes: candidate.plaintext(),
+        }),
+        ..e
+    };
+    assert_eq!(
+        evaluate_test_retained_session(
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            current,
+            decode
+        ),
+        LocalDecision::Allow
+    );
+    assert_eq!(
+        evaluate_test_retained_session(
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            TestRetainedSession {
+                boot: BOOT,
+                ..current
+            },
+            decode
+        ),
+        LocalDecision::Deny
+    );
+    let max =
+        encode_test_retained_state(9_007_199_254_740_991, &old, &cp, &clock, identity()).unwrap();
+    let max_ref = ProtectedReference::for_candidate(SCOPE, 9_007_199_254_740_991, &max).unwrap();
+    assert!(
+        prepare_test_retained_update(
+            TestRetainedSession {
+                reference: Some(&max_ref),
+                primary: Some(BlobSlot {
+                    generation: 9_007_199_254_740_991,
+                    bytes: &max
+                }),
+                ..e
+            },
+            &next,
+            TestRetainedTimeAdvance::Observe,
+            |_, _| panic!("generation exhausted")
+        )
+        .is_err()
+    );
+}
