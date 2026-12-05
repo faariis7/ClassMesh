@@ -1,0 +1,9 @@
+# Historical synthetic fixtures. Evidence: docs/evidence/GITLEAKS_HISTORICAL_FINDINGS_2026-12-05.md
+3503d05c92371a9788a60ba789eb0949d521d20f:tools/classmesh-lab/src/bin/classmesh-multicast-probe.rs:generic-api-key:400
+7622039bade290bab04cc3eda2c825b5820a93de:crates/classmesh-security/tests/commercial_proof_signature.rs:generic-api-key:51
+788164b94d21a37b9db58b8a4a9c524b018fea2a:tools/classmesh-lab/src/bin/classmesh-multicast-probe.rs:generic-api-key:397
+89b64c671bcca07855e71345f62e6e807fe2e9bb:crates/classmesh-security/tests/fixtures/commercial-grants.json:jwt:46
+89b64c671bcca07855e71345f62e6e807fe2e9bb:crates/classmesh-security/tests/fixtures/commercial-grants.json:jwt:70
+89b64c671bcca07855e71345f62e6e807fe2e9bb:crates/classmesh-security/tests/fixtures/commercial-grants.json:jwt:91
+89b64c671bcca07855e71345f62e6e807fe2e9bb:crates/classmesh-security/tests/fixtures/commercial-grants.json:jwt:114
+89b64c671bcca07855e71345f62e6e807fe2e9bb:crates/classmesh-security/tests/fixtures/commercial-grants.json:jwt:117
