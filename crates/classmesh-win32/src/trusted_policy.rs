@@ -14,8 +14,8 @@ use crate::{
     registry_epoch::RegistryAnchor,
 };
 use classmesh_security::{
-    AuthorizationStore, CredentialFingerprint, PrincipalId, persistence::DurableAuthorizationState,
-    policy_epoch::encode_bound_policy_checkpoint,
+    AuthorizationStore, CredentialFingerprint, PrincipalId, PrincipalKind,
+    persistence::DurableAuthorizationState, policy_epoch::encode_bound_policy_checkpoint,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -172,6 +172,20 @@ pub fn provision_installed(epoch: u64, bytes: &[u8]) -> io::Result<()> {
 pub fn provision_startup_inputs(identity: &[u8], config: &[u8]) -> io::Result<()> {
     provision_inputs_at("ClassMesh", identity, config)
 }
+/// Validate the same candidate policy, machine identity, non-exportable CNG key
+/// and control config used by `provision_fresh_install`, but WITHOUT creating
+/// any ProgramData/Registry state. This checks candidate consistency only; it
+/// does not establish an issuer trust root, Service readiness, or that the
+/// destination namespace is unused. The caller must separately verify those.
+pub fn check_fresh_install_candidate(
+    epoch: u64,
+    policy: &[u8],
+    identity: &[u8],
+    config: &[u8],
+) -> io::Result<()> {
+    preflight_fresh_install(epoch, policy, identity, config)
+}
+
 /// Provision all required inputs of a fresh opt-in Service installation. No
 /// filesystem or Registry creation occurs before the candidate policy, machine
 /// credential, non-exportable CNG key and config agree. A crash after the first
@@ -306,8 +320,18 @@ fn verify_identity_authorization(
     }
     let leaf = identity.certificate_chain_der.first().ok_or_else(denied)?;
     let fingerprint = CredentialFingerprint(Sha256::digest(leaf).into());
-    if authorization.principal_for_credential(fingerprint, now_ms)
-        != Some(PrincipalId(identity.principal_id))
+    let device_id = PrincipalId(identity.principal_id);
+    if authorization.principal_for_credential(fingerprint, now_ms) != Some(device_id) {
+        return Err(denied());
+    }
+    // The protected LocalSystem Service is a StudentDevice endpoint. Merely
+    // finding a valid credential in the policy is insufficient: a separately
+    // enrolled Teacher or an Administrator/Worker/Service principal must never
+    // be rebound as the device's machine identity, even when its certificate
+    // and non-exportable CNG key match exactly.
+    if !authorization
+        .principal(device_id)
+        .is_some_and(|principal| principal.kind == PrincipalKind::StudentDevice)
     {
         return Err(denied());
     }
@@ -1109,7 +1133,7 @@ mod tests {
         let principal = [7_u8; 32];
         let policy = serde_json::to_vec(&serde_json::json!({
             "version": 1,
-            "principals": [{"id": principal, "kind": 4, "enabled": true,
+            "principals": [{"id": principal, "kind": 2, "enabled": true,
                 "permissions": [], "credentials": [{"fingerprint": fingerprint,
                     "state": 1, "issued_at_unix_ms": 0,
                     "expires_at_unix_ms": null, "revoked_at_unix_ms": null}]}]
@@ -1122,6 +1146,39 @@ mod tests {
         }))
         .unwrap();
         let config = br#"{"version":1,"bind_address":"127.0.0.1:5151","multicast_interface":null}"#;
+        // A valid candidate must be inspectable WITHOUT installing a Registry
+        // anchor, creating a ProgramData root, or altering the existing VM.
+        check_fresh_install_candidate(1, &policy, &identity, config).unwrap();
+        // RED regression: a legitimately signed and authorized Teacher,
+        // Administrator, Service or Worker credential must NEVER be adopted as
+        // the privileged StudentDevice machine identity for the protected SCM
+        // Service. Matching public keys alone cannot establish principal role.
+        for forbidden_kind in [1_u8, 3, 4, 5] {
+            let mut wrong_role: serde_json::Value = serde_json::from_slice(&policy).unwrap();
+            wrong_role["principals"][0]["kind"] = forbidden_kind.into();
+            assert!(
+                check_fresh_install_candidate(
+                    1,
+                    &serde_json::to_vec(&wrong_role).unwrap(),
+                    &identity,
+                    config,
+                )
+                .is_err(),
+                "principal role {forbidden_kind} must not provision as StudentDevice",
+            );
+        }
+        assert!(
+            !policy_root.exists(),
+            "preflight must not create policy root"
+        );
+        assert!(
+            !startup_root.exists(),
+            "preflight must not create startup root"
+        );
+        assert!(check_fresh_install_candidate(1, &policy, b"bad identity", config).is_err());
+        assert!(check_fresh_install_candidate(1, &policy, &identity, b"bad config").is_err());
+        assert!(!policy_root.exists());
+        assert!(!startup_root.exists());
         // An existing policy must not become startable by a failed attempt to
         // seed startup inputs for a different fresh installation.
         let existing_scope = format!("ClassMesh-anchor-probe-fresh-existing-{suffix}");

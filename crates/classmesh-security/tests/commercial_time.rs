@@ -115,7 +115,7 @@ fn signed_fresh_challenges_cannot_reduce_retained_time_floor() {
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), &random).unwrap();
     let kid = "test-time-core";
     let header = r#"{"alg":"ES256","kid":"test-time-core","typ":"classmesh-test-time-anchor+jwt"}"#;
-    let sign = |payload: &str| {
+    let sign_with_header = |header: &str, payload: &str| {
         let input = format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(header),
@@ -124,6 +124,7 @@ fn signed_fresh_challenges_cannot_reduce_retained_time_floor() {
         let sig = signer.sign(&random, input.as_bytes()).unwrap();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
     };
+    let sign = |payload: &str| sign_with_header(header, payload);
     let request = TimeRequest {
         device: "test-device",
         challenge: "11111111-1111-4111-8111-111111111111",
@@ -138,6 +139,25 @@ fn signed_fresh_challenges_cannot_reduce_retained_time_floor() {
         )
     };
     let key = signer.public_key().as_ref();
+    let positional_header = r#"["ES256","test-time-core","classmesh-test-time-anchor+jwt"]"#;
+    assert!(
+        initialize_test_time_anchor(
+            &sign_with_header(positional_header, &payload(request, 1000)),
+            kid,
+            key,
+            request,
+        )
+        .is_err()
+    );
+    assert!(
+        initialize_test_time_anchor(
+            &sign_with_header(&format!(" \t\n{header}"), &payload(request, 1000)),
+            kid,
+            key,
+            request,
+        )
+        .is_ok()
+    );
     let first =
         accept_test_time_anchor(&sign(&payload(request, 1000)), kid, key, request, None).unwrap();
     let later = first.observe(request.boot, 2200).unwrap();

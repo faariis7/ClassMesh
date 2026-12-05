@@ -28,7 +28,8 @@ use classmesh_control::handshake::{
 use classmesh_control::live_authorization::LiveAuthorizationStore;
 use classmesh_control::presentation_state::{PresentationOwnership, PresentationOwnershipError};
 use classmesh_control::quic::{
-    ControlChannel, ControlTransportError, DEFAULT_IO_TIMEOUT, enrolled_server_config_with_resolver,
+    ControlChannel, ControlTransportError, DEFAULT_IO_TIMEOUT, SERVICE_RECONNECT_CODE,
+    enrolled_server_config_with_resolver,
 };
 use classmesh_control::receiver_playback_diagnostic_wire::build_after_authorized_teacher;
 use classmesh_control::receiver_telemetry_service_runtime::{
@@ -90,6 +91,10 @@ const PRESENTATION_START_TIMEOUT: Duration = Duration::from_secs(1);
 const FOCUSED_FEEDBACK_MAX_SILENCE: Duration = Duration::from_secs(2);
 const SYSTEM_ACTION_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 const TEACHER_INTERACTION_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+// A Worker may first acknowledge receipt (Accepted) and later report a real
+// terminal result. Bound this wait; an absent terminal is NEVER fabricated.
+const TEACHER_INTERACTION_COMPLETION_WAIT: Duration = Duration::from_secs(15);
+const TEACHER_INTERACTION_PROGRESS_CAPACITY: usize = 2;
 const CLIPBOARD_READ_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const FILE_TRANSFER_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 const PRESENTATION_FEEDBACK_BUS_CAPACITY: usize = 64;
@@ -207,7 +212,7 @@ pub(crate) struct TeacherInteractionDispatch {
     pub(crate) request_id: u64,
     pub(crate) request: TeacherInteractionRequest,
     pub(crate) commit: SystemActionCommit,
-    pub(crate) reply_tx: oneshot::Sender<TeacherInteractionDispatchOutcome>,
+    pub(crate) reply_tx: tokio_mpsc::Sender<TeacherInteractionDispatchOutcome>,
 }
 
 #[derive(Debug, Clone)]
@@ -519,17 +524,54 @@ fn teacher_interaction_failure(
 
 async fn await_teacher_interaction_dispatch(
     commit: SystemActionCommit,
-    reply_rx: &mut oneshot::Receiver<TeacherInteractionDispatchOutcome>,
+    reply_rx: &mut tokio_mpsc::Receiver<TeacherInteractionDispatchOutcome>,
 ) -> TeacherInteractionDispatchOutcome {
-    match tokio::time::timeout(TEACHER_INTERACTION_REPLY_TIMEOUT, &mut *reply_rx).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(_)) => TeacherInteractionDispatchOutcome::ReplyDropped,
+    match tokio::time::timeout(TEACHER_INTERACTION_REPLY_TIMEOUT, reply_rx.recv()).await {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => TeacherInteractionDispatchOutcome::ReplyDropped,
         Err(_) if commit.cancel() => TeacherInteractionDispatchOutcome::TimedOut,
+        // Preserve the pre-existing fail-closed behavior for an already
+        // committed command: an ambiguous timeout is not a definitive failure.
         Err(_) if commit.is_committed() => reply_rx
+            .recv()
             .await
             .unwrap_or(TeacherInteractionDispatchOutcome::ReplyDropped),
         Err(_) => TeacherInteractionDispatchOutcome::Cancelled,
     }
+}
+
+/// One in-flight authenticated Teacher command, bounded by its original
+/// deadline. Crucially, this is polled concurrently with other control and
+/// heartbeat frames, never awaited inline after returning Accepted.
+struct PendingTeacherTerminal {
+    request_id: u64,
+    kind: TeacherInteractionKind,
+    deadline: tokio::time::Instant,
+    reply_rx: tokio_mpsc::Receiver<TeacherInteractionDispatchOutcome>,
+}
+
+async fn wait_teacher_terminal_or_expiry(
+    pending: &mut Option<PendingTeacherTerminal>,
+) -> Option<TeacherInteractionDispatchOutcome> {
+    let Some(pending) = pending.as_mut() else {
+        return std::future::pending().await;
+    };
+    // Use an absolute deadline so unrelated heartbeat/media traffic cannot
+    // reset the clock and hold an old authenticated request forever.
+    tokio::time::timeout_at(pending.deadline, pending.reply_rx.recv())
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+async fn await_teacher_interaction_completion(
+    reply_rx: &mut tokio_mpsc::Receiver<TeacherInteractionDispatchOutcome>,
+) -> Option<TeacherInteractionDispatchOutcome> {
+    tokio::time::timeout(TEACHER_INTERACTION_COMPLETION_WAIT, reply_rx.recv())
+        .await
+        .ok()
+        .flatten()
 }
 
 fn system_action_result(
@@ -637,7 +679,7 @@ const MEDIA_START_CANCELLED: u8 = 2;
 pub(crate) struct MediaStartCommit(Arc<AtomicU8>);
 
 impl MediaStartCommit {
-    fn pending() -> Self {
+    pub(crate) fn pending() -> Self {
         Self(Arc::new(AtomicU8::new(MEDIA_START_PENDING)))
     }
 
@@ -844,6 +886,7 @@ struct WorkerCapabilitySnapshot {
 #[derive(Debug, Default)]
 pub(crate) struct WorkerCapabilityState {
     snapshot: Mutex<WorkerCapabilitySnapshot>,
+    media_epoch: AtomicU64,
 }
 
 const WORKER_CAP_DXGI_CAPTURE: u8 = 1 << 0;
@@ -851,6 +894,24 @@ const WORKER_CAP_H264_HARDWARE_ENCODE: u8 = 1 << 1;
 const WORKER_CAP_TELEMETRY_GRANT_V11: u8 = 1 << 2;
 
 impl WorkerCapabilityState {
+    fn generation(&self) -> Option<u64> {
+        let snapshot = self.lock_snapshot();
+        (snapshot.generation != 0).then_some(snapshot.generation)
+    }
+
+    fn media_epoch(&self) -> u64 {
+        self.media_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn retire_media(&self) {
+        self.media_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn teacher_route_retired(&self, worker: Option<u64>, epoch: Option<u64>) -> bool {
+        worker.is_some_and(|expected| self.generation() != Some(expected))
+            || epoch.is_some_and(|expected| self.media_epoch() != expected)
+    }
+
     pub(crate) fn activate(&self, generation: u64, process_id: u32, session_id: u32) {
         let mut snapshot = self.lock_snapshot();
         *snapshot = WorkerCapabilitySnapshot {
@@ -1532,10 +1593,10 @@ impl ControlRuntime {
         if let Some(stop_tx) = self.stop_tx.take() {
             let _ = stop_tx.send(());
         }
-        if let Some(thread) = self.thread.take() {
-            if thread.join().is_err() {
-                eprintln!("ClassMesh control runtime thread panicked during shutdown");
-            }
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            eprintln!("ClassMesh control runtime thread panicked during shutdown");
         }
     }
 }
@@ -1600,7 +1661,7 @@ async fn run_listener(
     loop {
         tokio::select! {
             _ = &mut stop_rx => {
-                endpoint.close(0_u32.into(), b"service stopping");
+                endpoint.close(SERVICE_RECONNECT_CODE.into(), b"service stopping");
                 endpoint.wait_idle().await;
                 break;
             }
@@ -1634,6 +1695,7 @@ async fn run_listener(
                     };
 
                     let session_id = next_session_id(&session_ids);
+                    let admitted_worker = worker_capabilities.generation();
                     let hello_config = ServerHelloConfig {
                         local_version: PROTOCOL_VERSION,
                         local_capabilities: service_hello_capabilities(
@@ -1692,6 +1754,11 @@ async fn run_listener(
                                 connection.close(0_u32.into(), b"enrolled peer no longer authorized");
                                 return;
                             }
+                            if session.negotiated.role == classmesh_protocol::ControlRole::Teacher
+                                && admitted_worker != worker_capabilities.generation() {
+                                connection.close(SERVICE_RECONNECT_CODE.into(), b"Student Worker changed during Hello");
+                                return;
+                            }
                             eprintln!(
                                 "ClassMesh enrolled control session {} established",
                                 peer.control_session_id
@@ -1712,6 +1779,7 @@ async fn run_listener(
                                     presentation_dispatch: &presentation_dispatch,
                                     presentation_feedback: &presentation_feedback,
                                     worker_capabilities: worker_capabilities.as_ref(),
+                                    admitted_worker,
                                     presentation: &presentation,
                                     multicast_interface,
                                 },
@@ -1757,6 +1825,7 @@ struct EstablishedSessionRuntime<'a> {
     presentation_dispatch: &'a PresentationDispatchChannels,
     presentation_feedback: &'a PresentationFeedbackBus,
     worker_capabilities: &'a WorkerCapabilityState,
+    admitted_worker: Option<u64>,
     presentation: &'a PresentationDispatchState,
     multicast_interface: Option<Ipv4Addr>,
 }
@@ -1792,6 +1861,20 @@ async fn await_presentation_start(
     }
 }
 
+async fn await_live_presentation_start(
+    connection: &quinn::Connection,
+    commit: MediaStartCommit,
+    reply_rx: &mut oneshot::Receiver<Result<(), String>>,
+) -> Result<(), String> {
+    tokio::select! {
+        result = await_presentation_start(commit.clone(), reply_rx) => result,
+        _ = connection.closed() => {
+            commit.cancel();
+            Err("control.presentation.start_disconnected".to_owned())
+        }
+    }
+}
+
 async fn run_established_session(
     connection: &quinn::Connection,
     channel: ControlChannel,
@@ -1811,6 +1894,7 @@ async fn run_established_session(
         presentation_dispatch,
         presentation_feedback,
         worker_capabilities,
+        admitted_worker,
         presentation,
         multicast_interface,
     } = runtime;
@@ -1850,9 +1934,71 @@ async fn run_established_session(
         }
     });
     let _receive_pump = ReceivePumpGuard(receive_pump);
+    let mut pending_teacher_terminal: Option<PendingTeacherTerminal> = None;
+    let mut presentation_epoch = None;
+    let mut worker_tick = tokio::time::interval(Duration::from_millis(250));
+    worker_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let teacher = session.negotiated.role == classmesh_protocol::ControlRole::Teacher;
+    let retire_route = |epoch| {
+        if teacher && worker_capabilities.teacher_route_retired(admitted_worker, epoch) {
+            connection.close(
+                SERVICE_RECONNECT_CODE.into(),
+                b"Student Worker or presentation lifetime retired",
+            );
+            true
+        } else {
+            false
+        }
+    };
 
     loop {
+        if retire_route(presentation_epoch) {
+            return;
+        }
         let mut envelope = tokio::select! {
+            _ = worker_tick.tick(), if teacher => continue,
+            terminal = wait_teacher_terminal_or_expiry(&mut pending_teacher_terminal) => {
+                if retire_route(presentation_epoch) {
+                    return;
+                }
+                let Some(pending) = pending_teacher_terminal.take() else {
+                    continue;
+                };
+                let Some(outcome) = terminal else {
+                    // Absence of actual Worker confirmation is never reported
+                    // as Completed, and cannot block the authenticated peer.
+                    continue;
+                };
+                let result = teacher_interaction_failure(pending.kind, outcome);
+                // Worker routing already deduplicates Accepted. Do not let a
+                // duplicate or malformed interim result become terminal ACK.
+                if result.state == TeacherInteractionState::Accepted as i32 {
+                    pending_teacher_terminal = Some(pending);
+                    continue;
+                }
+                let Some(next_sequence) = outbound_sequence.checked_add(1) else {
+                    connection.close(0_u32.into(), b"control sequence exhausted");
+                    return;
+                };
+                let response = ControlEnvelope {
+                    control_session_id: session.control_session_id,
+                    sequence: next_sequence,
+                    protocol_version: Some(WireProtocolVersion {
+                        major: u32::from(session.negotiated.version.major),
+                        minor: u32::from(session.negotiated.version.minor),
+                    }),
+                    request_id: pending.request_id,
+                    payload: Some(control_envelope::Payload::TeacherInteractionResult(result)),
+                };
+                if let Err(error) = send.send(&response).await {
+                    eprintln!("ClassMesh Teacher terminal result transport failed: {}",
+                        transport_diagnostic_code(&error));
+                    connection.close(0_u32.into(), b"teacher result transport failed");
+                    return;
+                }
+                outbound_sequence = next_sequence;
+                continue;
+            }
             inbound = inbound_rx.recv() => {
                 match inbound {
                     Some(ControlInboundEvent::Envelope(envelope)) => envelope,
@@ -2072,6 +2218,9 @@ async fn run_established_session(
                 continue;
             }
         };
+        if retire_route(presentation_epoch) {
+            return;
+        }
         last_inbound_at = Instant::now();
 
         // One canonical Service-owned authorization store. Re-sample on
@@ -2298,7 +2447,8 @@ async fn run_established_session(
                                                             },
                                                         ) {
                                                         Ok(()) => {
-                                                            await_presentation_start(
+                                                            await_live_presentation_start(
+                                                                connection,
                                                                 commit,
                                                                 &mut reply_rx,
                                                             )
@@ -2342,8 +2492,12 @@ async fn run_established_session(
                                                 },
                                             ) {
                                                 Ok(()) => {
-                                                    await_presentation_start(commit, &mut reply_rx)
-                                                        .await
+                                                    await_live_presentation_start(
+                                                        connection,
+                                                        commit,
+                                                        &mut reply_rx,
+                                                    )
+                                                    .await
                                                 }
                                                 Err(mpsc::TrySendError::Full(_)) => {
                                                     Err("control.presentation.start_backpressure"
@@ -2782,12 +2936,11 @@ async fn run_established_session(
                     }
                 }
 
-                let installed_binding = match tokio::time::timeout(
-                    PRESENTATION_KEY_INSTALL_TIMEOUT,
-                    &mut reply_rx,
-                )
-                .await
-                {
+                let key_result = tokio::select! {
+                    _ = connection.closed() => return,
+                    result = tokio::time::timeout(PRESENTATION_KEY_INSTALL_TIMEOUT, &mut reply_rx) => result,
+                };
+                let installed_binding = match key_result {
                     Ok(Ok(Ok(binding))) if binding == expected_binding => binding,
                     Ok(Ok(Ok(_))) => {
                         eprintln!(
@@ -2797,6 +2950,9 @@ async fn run_established_session(
                         return;
                     }
                     Ok(Ok(Err(code))) => {
+                        if retire_route(presentation_epoch) {
+                            return;
+                        }
                         eprintln!("ClassMesh presentation key rejected: {code}");
                         connection.close(0_u32.into(), b"presentation key worker rejected");
                         return;
@@ -2885,12 +3041,30 @@ async fn run_established_session(
                     &envelope,
                     now_unix_ms,
                 ) {
-                    Ok(PrivilegedControlCommand::PresentationStart(start)) => presentation.start(
-                        peer.identity.principal_id(),
-                        session.control_session_id,
-                        start.presentation_id,
-                        start.stream_id,
-                    ),
+                    Ok(PrivilegedControlCommand::PresentationStart(start)) => {
+                        let epoch = worker_capabilities.media_epoch();
+                        if InputAvailability::load(input.channels.availability.as_ref())
+                            != InputAvailability::Ready
+                        {
+                            PresentationStatus {
+                                presentation_id: start.presentation_id,
+                                stream_id: start.stream_id,
+                                state: WirePresentationState::Rejected as i32,
+                                diagnostic: "control.presentation.worker_unavailable".to_owned(),
+                            }
+                        } else {
+                            let status = presentation.start(
+                                peer.identity.principal_id(),
+                                session.control_session_id,
+                                start.presentation_id,
+                                start.stream_id,
+                            );
+                            if status.state == WirePresentationState::Starting as i32 {
+                                presentation_epoch = Some(epoch);
+                            }
+                            status
+                        }
+                    }
                     Ok(PrivilegedControlCommand::PresentationStop(stop)) => presentation.stop(
                         peer.identity.principal_id(),
                         session.control_session_id,
@@ -2914,6 +3088,7 @@ async fn run_established_session(
                 };
 
                 if status.state == WirePresentationState::Stopped as i32 {
+                    presentation_epoch = None;
                     installed_presentation_key = None;
                     worker_key_lease.clear_now();
                 }
@@ -3083,7 +3258,8 @@ async fn run_established_session(
                 }
                 let request_id = envelope.request_id;
                 let commit = SystemActionCommit::pending();
-                let (reply_tx, mut reply_rx) = oneshot::channel();
+                let (reply_tx, mut reply_rx) =
+                    tokio_mpsc::channel(TEACHER_INTERACTION_PROGRESS_CAPACITY);
                 let dispatch = TeacherInteractionDispatch {
                     control_session_id: session.control_session_id,
                     request_id,
@@ -3091,24 +3267,31 @@ async fn run_established_session(
                     commit: commit.clone(),
                     reply_tx,
                 };
-                let outcome = match teacher_interactions.tx.try_send(dispatch) {
-                    Ok(()) => await_teacher_interaction_dispatch(commit, &mut reply_rx).await,
-                    Err(mpsc::TrySendError::Full(_)) => {
-                        TeacherInteractionDispatchOutcome::Backpressure
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        TeacherInteractionDispatchOutcome::ServiceUnavailable
+                let outcome = if pending_teacher_terminal.is_some() {
+                    // Exactly one pending final Worker result may own this
+                    // enrolled control session. The uncommitted dispatch is
+                    // dropped without starting a second execution.
+                    TeacherInteractionDispatchOutcome::Backpressure
+                } else {
+                    match teacher_interactions.tx.try_send(dispatch) {
+                        Ok(()) => await_teacher_interaction_dispatch(commit, &mut reply_rx).await,
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            TeacherInteractionDispatchOutcome::Backpressure
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            TeacherInteractionDispatchOutcome::ServiceUnavailable
+                        }
                     }
                 };
                 let result = teacher_interaction_failure(kind, outcome);
+                let is_accepted = result.state == TeacherInteractionState::Accepted as i32;
                 let Some(next_sequence) = outbound_sequence.checked_add(1) else {
                     connection.close(0_u32.into(), b"control sequence exhausted");
                     return;
                 };
-                outbound_sequence = next_sequence;
                 let response = ControlEnvelope {
                     control_session_id: session.control_session_id,
-                    sequence: outbound_sequence,
+                    sequence: next_sequence,
                     protocol_version: Some(WireProtocolVersion {
                         major: u32::from(session.negotiated.version.major),
                         minor: u32::from(session.negotiated.version.minor),
@@ -3123,6 +3306,15 @@ async fn run_established_session(
                     );
                     connection.close(0_u32.into(), b"teacher interaction result failed");
                     return;
+                }
+                outbound_sequence = next_sequence;
+                if is_accepted {
+                    pending_teacher_terminal = Some(PendingTeacherTerminal {
+                        request_id,
+                        kind,
+                        deadline: tokio::time::Instant::now() + TEACHER_INTERACTION_COMPLETION_WAIT,
+                        reply_rx,
+                    });
                 }
             }
             Some(control_envelope::Payload::FileTransferOffer(_))
@@ -3769,6 +3961,84 @@ mod tests {
         if sub_tick_before < accepted_at {
             assert!(!service_diagnostic_fresh_at(accepted_at, sub_tick_before));
         }
+    }
+
+    #[test]
+    fn teacher_terminal_wait_does_not_block_other_control_events_and_expires_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test Tokio runtime");
+        runtime.block_on(async {
+            let (terminal_tx, terminal_rx) = tokio_mpsc::channel(2);
+            let mut pending = Some(PendingTeacherTerminal {
+                request_id: 51,
+                kind: TeacherInteractionKind::Message,
+                deadline: tokio::time::Instant::now() + Duration::from_millis(80),
+                reply_rx: terminal_rx,
+            });
+            let (inbound_tx, mut inbound_rx) = tokio_mpsc::channel::<ControlInboundEvent>(1);
+            inbound_tx.send(ControlInboundEvent::Timeout).await.unwrap();
+            let unrelated_won = tokio::select! {
+                input = inbound_rx.recv() => matches!(input, Some(ControlInboundEvent::Timeout)),
+                _ = wait_teacher_terminal_or_expiry(&mut pending) => false,
+            };
+            assert!(unrelated_won, "one accepted message must not stall live heartbeat/control processing");
+            terminal_tx.try_send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
+                kind: TeacherInteractionKind::Message as i32,
+                state: TeacherInteractionState::Completed as i32,
+                diagnostic: String::new(),
+            })).unwrap();
+            assert!(matches!(wait_teacher_terminal_or_expiry(&mut pending).await, Some(TeacherInteractionDispatchOutcome::Result(result)) if result.state == TeacherInteractionState::Completed as i32));
+            // An accepted command with no subsequent Worker result must never
+            // turn the absence of evidence into a fabricated completion.
+            let (_unanswered, no_answer) = tokio_mpsc::channel(2);
+            let mut expired = Some(PendingTeacherTerminal {
+                request_id: 52,
+                kind: TeacherInteractionKind::Message,
+                deadline: tokio::time::Instant::now() + Duration::from_millis(1),
+                reply_rx: no_answer,
+            });
+            assert!(wait_teacher_terminal_or_expiry(&mut expired).await.is_none());
+        });
+    }
+
+    #[test]
+    fn teacher_progress_channel_preserves_real_terminal_and_never_fabricates_completion() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test Tokio runtime");
+        runtime.block_on(async {
+            let (tx, mut rx) = tokio_mpsc::channel(TEACHER_INTERACTION_PROGRESS_CAPACITY);
+            assert_eq!(TEACHER_INTERACTION_PROGRESS_CAPACITY, 2);
+            tx.try_send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
+                kind: TeacherInteractionKind::Message as i32,
+                state: TeacherInteractionState::Accepted as i32,
+                diagnostic: String::new(),
+            })).unwrap();
+            tx.try_send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
+                kind: TeacherInteractionKind::Message as i32,
+                state: TeacherInteractionState::Completed as i32,
+                diagnostic: String::new(),
+            })).unwrap();
+            assert!(matches!(rx.recv().await, Some(TeacherInteractionDispatchOutcome::Result(result)) if result.state == TeacherInteractionState::Accepted as i32));
+            assert!(matches!(await_teacher_interaction_completion(&mut rx).await, Some(TeacherInteractionDispatchOutcome::Result(result)) if result.state == TeacherInteractionState::Completed as i32));
+            drop(tx);
+            assert!(await_teacher_interaction_completion(&mut rx).await.is_none());
+
+            // A lone Accepted is not elevated to Completed when its sender
+            // disconnects without any Worker terminal evidence.
+            let (tx2, mut rx2) = tokio_mpsc::channel(TEACHER_INTERACTION_PROGRESS_CAPACITY);
+            tx2.try_send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
+                kind: TeacherInteractionKind::Message as i32,
+                state: TeacherInteractionState::Accepted as i32,
+                diagnostic: String::new(),
+            })).unwrap();
+            drop(tx2);
+            assert!(matches!(rx2.recv().await, Some(TeacherInteractionDispatchOutcome::Result(result)) if result.state == TeacherInteractionState::Accepted as i32));
+            assert!(await_teacher_interaction_completion(&mut rx2).await.is_none());
+        });
     }
 
     #[test]
@@ -4486,6 +4756,54 @@ mod tests {
     }
 
     #[test]
+    fn presentation_start_uncommitted_timeout_cancels_late_worker_commit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test Tokio runtime");
+        runtime.block_on(async {
+            let commit = MediaStartCommit::pending();
+            let (reply_tx, mut reply_rx) = oneshot::channel();
+            let result = await_presentation_start(commit.clone(), &mut reply_rx).await;
+            assert_eq!(result, Err("control.presentation.start_timeout".to_owned()));
+            assert!(
+                !commit.try_commit(),
+                "late worker must not commit a timed-out start"
+            );
+            drop(reply_tx);
+        });
+    }
+
+    #[test]
+    fn presentation_start_committed_before_timeout_waits_for_late_worker_result() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test Tokio runtime");
+        runtime.block_on(async {
+            let commit = MediaStartCommit::pending();
+            let (reply_tx, mut reply_rx) = oneshot::channel();
+            assert!(commit.try_commit());
+            let mut result = std::pin::pin!(await_presentation_start(commit, &mut reply_rx));
+            std::future::poll_fn(|cx| {
+                assert!(result.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+
+            // Keep the reply pending while the deadline passes.
+            tokio::select! {
+                biased;
+                outcome = &mut result => panic!("committed start resolved before reply: {outcome:?}"),
+                () = tokio::time::sleep(PRESENTATION_START_TIMEOUT) => {}
+            }
+
+            reply_tx.send(Ok(())).expect("reply receiver must remain alive");
+            assert_eq!(result.await, Ok(()));
+        });
+    }
+
+    #[test]
     fn focused_media_start_commit_is_single_winner() {
         let cancelled = MediaStartCommit::pending();
         assert!(cancelled.cancel());
@@ -5025,6 +5343,20 @@ mod tests {
         assert_eq!(cleanup_rx.try_recv(), Ok(()));
         assert_eq!(input.owner.load(Ordering::Acquire), 0);
         assert!(input.try_acquire_owner(42));
+    }
+
+    #[test]
+    fn teacher_route_retires_on_worker_replacement_or_media_suspension_only_when_bound() {
+        let state = WorkerCapabilityState::default();
+        state.activate(10, 53, 1);
+        let worker = state.generation();
+        let epoch = state.media_epoch();
+        assert!(!state.teacher_route_retired(worker, Some(epoch)));
+        state.retire_media();
+        assert!(state.teacher_route_retired(worker, Some(epoch)));
+        assert!(!state.teacher_route_retired(worker, None));
+        state.activate(11, 53, 1);
+        assert!(state.teacher_route_retired(worker, None));
     }
 
     #[test]

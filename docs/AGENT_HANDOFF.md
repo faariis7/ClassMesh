@@ -1,3 +1,78 @@
+## Final Windows integration handoff
+
+Use the advanced qualification procedure for the extended QUIC measurements
+and for recording locked-file, low-space and interrupted-upgrade outcomes on
+a disposable Windows x64 guest. See the separate commercial handoff contract
+before adopting the synthetic stack. [Advanced qualification](WINDOWS_ADVANCED_QUALIFICATION.md)
+[Commercial integration contract](COMMERCIAL_TEACHER_SERVICE_CONTRACT.md)
+
+Start from the single release integration candidate. Use the hosted Windows kit receipt and exact CI/CodeQL/RustSec/fuzz results. Keep M2 approvals scoped to the specific signed images and owner window. The other milestone PRs document review and historical lab evidence. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
+Use the qualification logs from Draft #781 for fresh, repair, upgrade and uninstall refusal while the hosted runner owns the stopped, disabled Service fixture. Each case saves verbose MSI output and a before/after JSON record. For Stable qualification, obtain both managed Authenticode pins and the separate CMS pin. Reserve VM1 for independently approved exact images and the current owner window.
+
+## Windows M5 handoff
+
+- Parent is M4 Draft [#779](https://github.com/faariis7/ClassMesh/pull/779) at `5dc025ef1474b08ff9f630bcb66d98bd8ecbd9c9`.
+- CI publishes explicit unsigned Preview installer artifacts and separate native qualification logs. Check the run for the exact PR head before recording hashes or outcomes.
+- The Student MSI stages the same-run protected Service and provisioner plus the indexed Worker. Use the existing protected enrollment and SCM guards for actual activation.
+- Follow the [M5 installer and qualification guide](WINDOWS_M5_INSTALLER.md) on a separate disposable Windows x64 environment. Keep active M2 resources outside the run.
+- See the [commercial deployment foundation](COMMERCIAL_DEPLOYMENT_FOUNDATION.md) for proposed offline entitlement and diagnostics boundaries.
+
+## Installed M4 handoff
+
+Use the separate M4 candidate stacked on Draft #778. Confirm the exact Windows
+artifacts and protected M2 prerequisites before testing. The installed Teacher
+uses a fresh authenticated session and explicit new Start after an interrupted
+presentation. Verify both transports and record the native restart, sleep,
+lock, expiration and leak evidence. The earlier VM1 baseline remains evidence
+about its own signed revision. Follow the
+[M4 runtime qualification](M4_RUNTIME_RECOVERY_QUALIFICATION.md).
+
+## Trusted Teacher startup handoff
+
+Resume from the unified Draft PR #776. The Windows executable and read-only
+probe use the exact same authenticated producer. The independent signer and
+candidate policy tools ship in the Phase 6F lab artifact. Do not register
+Service, publish protected Windows state or approve a production signer outside
+an explicit owner-approved scope. See the
+[Teacher lab procedure](../tools/classmesh-lab/WINDOWS_TEACHER_LIVE.md).
+
+VM1 cleanup was verified on 2026-11-26. The exact signed `353c38a8` images
+reached protected LocalSystem Service and enrolled Teacher QUIC. The next
+runtime regression is a positive Service-token check by the ordinary Worker
+in Session 1. The native probe returned Win32 error 5 opening the exact
+Service process. Keep Session 0, pipe PID, liveness and LocalSystem checks
+when correcting that path. See the
+[VM1 run record](WINDOWS_RUNTIME_PLAN.md#protected-vm1-run--2026-11-26).
+
+## Installed Teacher presentation handoff
+
+Use [Draft PR #778](https://github.com/faariis7/ClassMesh/pull/778) to qualify
+protected Unicast and Multicast. The existing protected Service, Worker IPC
+and transport wire contracts supply the receiver and acknowledgments.
+The shared sender implementation in `presentation_multicast_send.rs` now
+offers a Unicast-only constructor used by the installed Teacher. Coordinate
+its review with [Draft #776](https://github.com/faariis7/ClassMesh/pull/776)
+when bringing #778 into the unified candidate. Read the
+[two-host procedure](M3_INSTALLED_PRESENTATION_QUALIFICATION.md) for required
+provisioning, native status checks, refusal/restart evidence and separate
+software-decode smoke scope.
+
+## Unified RC follow-up — 2026-11-25
+
+Resume from [#776](https://github.com/faariis7/ClassMesh/pull/776) and refresh
+its live SHA and checks. #777 is the Service/SCM source. Continue integration
+work on #776 and keep the source branches intact. The committed start timeout,
+Worker fence and exact key lease are in the Service dispatch loop. Targeted native
+regressions use `cargo test --locked -p classmesh-service presentation`.
+
+The x64 qualification package is unsigned; record source SHA, attempt and hashes
+before using it. Use the [Windows runtime](WINDOWS_RUNTIME_PLAN.md),
+[M3 hardware](M3_ASYNC_H264_HARDWARE_QUALIFICATION.md) and
+[dependency audit](RUST_DEPENDENCY_AUDIT.md) guides. Leave #688 open until the
+authorized physical/runtime evidence is recorded. Independent trust and release
+sign-off remain with the corresponding owners.
+
 # ClassMesh Agent Handoff
 
 ## ASTRA WORK HANDOFF — 2026-10-31 create-only release signing

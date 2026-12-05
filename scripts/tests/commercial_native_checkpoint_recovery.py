@@ -37,9 +37,12 @@ def invoke(vm, mode, scope, digests=None):
 
 
 def witness(output, name, hex_length):
-    values = re.findall(rf"^{name}=([0-9a-f]{{{hex_length}}})$", output, re.MULTILINE)
+    prefix = f"{name}="
+    values = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
     if len(values) != 1:
         raise RuntimeError(f"missing or duplicate {name} witness")
+    if re.fullmatch(rf"[0-9a-f]{{{hex_length}}}", values[0]) is None:
+        raise RuntimeError(f"invalid {name} witness")
     return values[0]
 
 

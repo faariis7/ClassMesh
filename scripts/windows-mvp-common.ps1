@@ -369,3 +369,83 @@ function Get-MvpWindowsObservation {
     } catch { $worker.status='UNKNOWN'; $worker.error=$_.Exception.Message }
     [pscustomobject]@{service=$service;worker=$worker;enrollment=(Get-MvpEnrollmentObservation)}
 }
+
+function ConvertTo-MvpShareableObservation {
+    param($Observation)
+    [ordered]@{
+        service = [ordered]@{
+            status = $Observation.service.status; session_id = $Observation.service.session_id
+            binary_matches = $Observation.service.binary_matches
+            is_local_system = $Observation.service.start_name -eq 'LocalSystem'
+        }
+        worker = [ordered]@{
+            status = $Observation.worker.status; expected_session_id = $Observation.worker.expected_session_id
+            candidate_count = @($Observation.worker.candidates).Count
+        }
+        enrollment = [ordered]@{
+            status = $Observation.enrollment.status; approval = $Observation.enrollment.approval
+            file_statuses = @($Observation.enrollment.files | ForEach-Object { $_.status })
+        }
+    }
+}
+
+function Get-MvpWindowsHostObservation {
+    param([string]$BundleDir, [int[]]$ExpectedUdpPorts = @())
+    $result = [ordered]@{
+        os_version = [Environment]::OSVersion.Version.ToString()
+        os_architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        process_architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+        bundle_volume_free_bytes = $null; install_volume_free_bytes = $null
+        gpu_driver_versions = $null; opengl = 'REQUIRES_INTERACTIVE_SMOKE'
+        active_non_loopback_interfaces = $null; occupied_requested_udp_ports = $null
+        installed_roles = $null; authenticode = [ordered]@{}; unavailable = @()
+    }
+    try {
+        $result.bundle_volume_free_bytes = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($BundleDir)).AvailableFreeSpace
+        $programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+        $result.install_volume_free_bytes = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($programFiles)).AvailableFreeSpace
+    } catch { $result.unavailable += 'DISK_SPACE_UNAVAILABLE' }
+    try {
+        $result.gpu_driver_versions = @(Get-CimInstance Win32_VideoController -Property DriverVersion -OperationTimeoutSec 5 -ErrorAction Stop |
+            ForEach-Object { $_.DriverVersion } | Where-Object { $_ -match '^[0-9.]{1,40}$' } | Sort-Object -Unique)
+    } catch { $result.unavailable += 'GPU_DRIVER_INVENTORY_UNAVAILABLE' }
+    try {
+        $result.active_non_loopback_interfaces = @(
+            [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+                Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' }
+        ).Count
+        if ($ExpectedUdpPorts.Count -gt 0) {
+            $result.occupied_requested_udp_ports = @(
+                [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveUdpListeners() |
+                    Where-Object { $_.Port -in $ExpectedUdpPorts } | ForEach-Object { $_.Port } | Sort-Object -Unique
+            )
+        }
+    } catch { $result.unavailable += 'NETWORK_INVENTORY_UNAVAILABLE' }
+    try {
+        $key = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+        try {
+            $arp = $key.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+            if ($null -eq $arp) { throw 'Installed Apps inventory unavailable' }
+            try {
+                $result.installed_roles = @(foreach ($name in $arp.GetSubKeyNames()) {
+                    $product = $arp.OpenSubKey($name)
+                    if ($null -eq $product) { continue }
+                    try {
+                        if ([string]$product.GetValue('DisplayName') -cmatch '^ClassMesh (Teacher|Student) \((Preview|Stable)\)$') {
+                            $role = $Matches[1]; $channel = $Matches[2]
+                            $version = [string]$product.GetValue('DisplayVersion')
+                            if ($version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,5}$') { $version = $null }
+                            [ordered]@{role=$role; channel=$channel; version=$version}
+                        }
+                    } finally { $product.Dispose() }
+                })
+            } finally { $arp.Dispose() }
+        } finally { $key.Dispose() }
+    } catch { $result.unavailable += 'INSTALLED_ROLES_UNAVAILABLE' }
+    foreach ($name in @('classmesh-teacher-ui.exe','classmesh-service.exe','classmesh-worker.exe')) {
+        try {
+            $result.authenticode[$name] = [string](Get-AuthenticodeSignature -LiteralPath (Join-Path $BundleDir $name) -ErrorAction Stop).Status
+        } catch { $result.authenticode[$name] = 'UNKNOWN' }
+    }
+    $result
+}

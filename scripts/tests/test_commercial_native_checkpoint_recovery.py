@@ -70,6 +70,18 @@ class CheckpointDriverTest(unittest.TestCase):
             lab.exercise(VM, SCOPE, guest)
         self.assertFalse(any(mode == "RecoverCommitted" for mode, _ in calls))
 
+    def test_ambiguous_committed_readback_blocks_recovery(self):
+        for field in ("CHECKPOINT_DIGEST", "FENCE"):
+            with self.subTest(field=field):
+                guest, calls = self.setup_guest({
+                    "ReadCommittedCheckpoint": (
+                        f"CHECKPOINT_DIGEST={COMMITTED}\nFENCE={FENCE_TWO}\n{field}=malformed"
+                    ),
+                })
+                with self.assertRaisesRegex(RuntimeError, f"missing or duplicate {field}"):
+                    lab.exercise(VM, SCOPE, guest)
+                self.assertFalse(any(mode == "RecoverCommitted" for mode, _ in calls))
+
     def test_unknown_interruption_keeps_files_and_registry_for_inspection(self):
         guest, calls = self.setup_guest({"InterruptCheckpoint": UnknownGuestOutcome("unavailable")})
         evidence = io.StringIO()

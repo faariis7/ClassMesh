@@ -1,5 +1,11 @@
 # ClassMesh Implementation Roadmap
 
+## Windows integration candidate
+
+The final Windows integration candidate carries M2–M5 through one source lineage. Stable shipment requires exact signed package approval, disposable Windows reboot recovery and the protected and physical qualification matrix. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
+Release qualification includes complete CycloneDX reference checks, registered-Service refusal on all Student MSI entry points, and an approved timestamp identity on both Stable MSIs. Evidence for genuine Message completion, physical rendering and recovery, and signed installation remains tracked in #688.
+
 This roadmap favors measured, recoverable primitives before UI breadth. It is deliberately Windows-first and treats Session 0 isolation, GPU lifecycle, transport backpressure and observability as architecture—not cleanup work.
 
 ## Current execution note — 2026-09-20
@@ -269,6 +275,8 @@ Add incrementally:
 Do not add an unrestricted remote-shell primitive as a convenience feature.
 
 ## Phase 13 — Installer, update and recovery
+
+The Windows M5 candidate adds role-specific MSI staging and signed update discovery. See the [installer qualification and release gates](WINDOWS_M5_INSTALLER.md) and the [separate commercial foundation](COMMERCIAL_DEPLOYMENT_FOUNDATION.md).
 
 Implement:
 
