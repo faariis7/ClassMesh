@@ -11,6 +11,10 @@ name = "classmesh-trusted-provision"
 path = "src/bin/trusted_provision.rs"
 required-features = ["experimental-trusted-policy"]
 
+[[example]]
+name = "commercial_coherent_registry_lab"
+required-features = ["experimental-commercial-synthetic"]
+
 [features]
 default = []
 experimental-commercial-synthetic = ["dep:classmesh-security", "classmesh-security/experimental-commercial-synthetic", "windows-sys/Win32_Security_Cryptography"]
