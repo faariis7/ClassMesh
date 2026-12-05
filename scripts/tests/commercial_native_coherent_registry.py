@@ -39,10 +39,13 @@ def rust(vm, workspace, *args):
     return r.stdout
 
 def unique_value(out, name, pattern):
-    vals = re.findall(r"^"+name+r"=("+pattern+r")$",out,re.M)
-    if len(vals)!=1:
-        raise ValueError("missing or duplicate "+name)
-    return vals[0]
+    prefix = f"{name}="
+    values = [line[len(prefix):] for line in out.splitlines() if line.startswith(prefix)]
+    if len(values) != 1:
+        raise ValueError(f"missing or duplicate {name}")
+    if not re.fullmatch(pattern, values[0]):
+        raise ValueError(f"invalid {name}")
+    return values[0]
 
 def ciphertext(out,name):
     val=unique_value(out,name,r"[A-Za-z0-9_-]{1,131072}")

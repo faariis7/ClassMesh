@@ -75,6 +75,13 @@ class CoherentDriverTest(unittest.TestCase):
             lab.exercise(VM,SCOPE,guest,native,stage)
         self.assertEqual(calls,[("native",("stage",))])
 
+    def test_conflicting_stage_material_stops_before_registry_or_file_operations(self):
+        output = material() + "\nPRIMARY_RECORD=invalid"
+        calls, guest, native, stage = self.setup(material_text=output)
+        with self.assertRaisesRegex(ValueError, "duplicate PRIMARY_RECORD"):
+            lab.exercise(VM, SCOPE, guest, native, stage)
+        self.assertEqual(calls, [("native", ("stage",))])
+
     def test_unknown_interruption_preserves_owned_fixture(self):
         calls,guest,native,stage=self.setup(overrides={"InterruptCheckpoint":UnknownGuestOutcome("timeout")})
         with self.assertRaises(UnknownGuestOutcome):
