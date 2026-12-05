@@ -1,7 +1,9 @@
 //! In-memory synthetic grant advancement. The caller must independently
 //! authenticate, persist and protect the prior checkpoint and trusted time.
 //! This is not the Windows storage adapter or local session authorization.
-use crate::commercial_grant::{GrantIdentity, GrantRole, GrantStatus, verify_test_grant};
+use crate::commercial_grant::{
+    GrantIdentity, GrantRole, GrantStatus, VerifiedTestGrant, verify_test_grant,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -43,6 +45,17 @@ impl GrantCheckpoint {
     }
     pub fn artifact_digest(&self) -> &[u8; 32] {
         &self.artifact_digest
+    }
+    pub(crate) fn matches_verified_artifact(
+        &self,
+        token: &str,
+        verified: &VerifiedTestGrant,
+    ) -> bool {
+        self.artifact_digest == hash(token.as_bytes())
+            && self.sequence == verified.sequence()
+            && self.term_revision == verified.term_revision()
+            && self.issued_at == verified.issued_at()
+            && self.grant_id == verified.grant_id()
     }
     pub(crate) fn matches_exact_artifact(&self, token: &str, time_floor: u64) -> bool {
         self.issued_at <= time_floor && self.artifact_digest == hash(token.as_bytes())
