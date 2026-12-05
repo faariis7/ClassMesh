@@ -133,6 +133,26 @@ class KitReceiptTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SBOM"):
                     kit.require_sbom_profile(broken, "classmesh-service")
 
+    def test_sbom_graph_rejects_components_unreachable_from_project(self):
+        doc = {
+            "bomFormat": "CycloneDX", "specVersion": "1.6",
+            "metadata": {
+                "component": {"name": "classmesh-service", "bom-ref": "root"},
+                "properties": [{"name": "cdx:rustc:sbom:target:triple",
+                                "value": "x86_64-pc-windows-msvc"}],
+            },
+            "components": [{"bom-ref": "direct"}, {"bom-ref": "transitive"}],
+            "dependencies": [
+                {"ref": "root", "dependsOn": ["direct"]},
+                {"ref": "direct", "dependsOn": ["transitive"]},
+                {"ref": "transitive"},
+            ],
+        }
+        kit.require_sbom_profile(doc, "classmesh-service")
+        doc["dependencies"][1]["dependsOn"] = []
+        with self.assertRaisesRegex(ValueError, "unreachable SBOM dependency"):
+            kit.require_sbom_profile(doc, "classmesh-service")
+
     def test_only_the_expected_payload_provenance_matches(self):
         roles = {
             "TeacherExe": {"path": "classmesh-teacher-ui.exe", "sha256": "a"},

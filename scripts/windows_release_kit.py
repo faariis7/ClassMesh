@@ -208,19 +208,28 @@ def require_sbom_profile(doc, project):
         if not isinstance(ref, str) or not ref or ref in component_refs:
             raise ValueError(f"Invalid or duplicate SBOM component reference for {project}")
         component_refs.add(ref)
-    node_refs = set()
+    graph = {}
     for node in dependencies:
         ref = node.get("ref") if isinstance(node, dict) else None
-        if not isinstance(ref, str) or ref not in component_refs or ref in node_refs:
+        if not isinstance(ref, str) or ref not in component_refs or ref in graph:
             raise ValueError(f"Invalid or duplicate SBOM dependency node for {project}")
-        node_refs.add(ref)
         edges = node.get("dependsOn", [])
         if (not isinstance(edges, list)
                 or any(not isinstance(edge, str) or edge not in component_refs for edge in edges)
                 or len(edges) != len(set(edges))):
             raise ValueError(f"Invalid or duplicate SBOM dependency edge for {project}")
-    if node_refs != component_refs:
+        graph[ref] = edges
+    if graph.keys() != component_refs:
         raise ValueError(f"Missing SBOM dependency node for {project}")
+    pending = [component["bom-ref"]]
+    reached = set()
+    while pending:
+        ref = pending.pop()
+        if ref not in reached:
+            reached.add(ref)
+            pending.extend(graph[ref])
+    if reached != component_refs:
+        raise ValueError(f"Found unreachable SBOM dependency for {project}")
 
 
 def check_parts(root, context):

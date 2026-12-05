@@ -36,6 +36,32 @@ try {
     MustReject ($valid + [char]0)
     MustReject ($valid.Replace("worker_state", "worker_state" + [char]13))
     MustReject ($valid + ('X' * 300))
+    # Model an old directory-entry length after the exact receipt file grew.
+    # The complete file must still be rejected by the read, before decoding.
+    [IO.File]::WriteAllText($receipt, $valid + ('X' * 300))
+    function Get-Item {
+        [CmdletBinding()]
+        param([string]$LiteralPath, [switch]$Force)
+        $entry = Microsoft.PowerShell.Management\Get-Item -LiteralPath $LiteralPath -Force:$Force
+        if ($entry.FullName -ceq $receipt) {
+            return [pscustomobject]@{
+                FullName = $entry.FullName
+                PSIsContainer = $entry.PSIsContainer
+                Attributes = $entry.Attributes
+                CreationTimeUtc = $entry.CreationTimeUtc
+                LastWriteTimeUtc = $entry.LastWriteTimeUtc
+                Length = $valid.Length
+            }
+        }
+        return $entry
+    }
+    try {
+        $readError = $null
+        try { Assert-AckReceipt $receipt } catch { $readError = $_.Exception.Message }
+        if ($readError -cne 'Receipt size outside bounded ACK evidence') {
+            throw ('ACK read did not enforce its own size bound. Actual error: ' + $readError)
+        }
+    } finally { Remove-Item Function:\Get-Item }
     MustReject ($valid -replace 'Completed','Accepted')
     MustReject ($valid -replace 'request_id=9','request_id=0')
     MustReject ($valid -replace 'request_id=9','request_id=18446744073709551616')
