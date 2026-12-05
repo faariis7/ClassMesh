@@ -844,6 +844,7 @@ dependencies = [
  "classmesh-win32",
  "classmesh-windows-runtime",
  "quinn",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",

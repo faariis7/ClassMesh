@@ -30,5 +30,8 @@ sha2 = "0.10.9"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 windows-service = "0.8.1"
 
+[target.'cfg(windows)'.dev-dependencies]
+rcgen = { version = "0.14", features = ["x509-parser"] }
+
 [lints]
 workspace = true
