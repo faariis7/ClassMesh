@@ -48,12 +48,13 @@ foreach ($name in @(Get-MvpExecutables)) {
 }
 $out = (New-Item -ItemType Directory -Path $OutputDir).FullName
 $bundle = (New-Item -ItemType Directory -Path (Join-Path $out 'classmesh-windows-mvp-x64')).FullName
-foreach ($name in @(Get-MvpRequiredFiles)) {
+foreach ($name in @(Get-MvpRequiredFiles | Where-Object { $_ -notlike '*.md' })) {
     $source = if ($name -in @(Get-MvpExecutables)) { Join-Path $BuildDir $name }
-        elseif ($name -like '*.md') { Join-Path (Join-Path $repo 'docs') $name }
         else { Join-Path $PSScriptRoot $name }
     Copy-Item -LiteralPath $source -Destination (Join-Path $bundle $name) -ErrorAction Stop
 }
+python -B (Join-Path $PSScriptRoot 'windows_release_kit.py') stage-guides --directory $bundle --source-revision $context.source_revision --operator-source $repo --guide-layout mvp
+if ($LASTEXITCODE -ne 0) { throw 'MVP operator guide staging failed' }
 & (Join-Path $bundle 'phase11f4-teacher-ui-smoke.ps1') -Mode IndexBundle -BundleDir $bundle
 & (Join-Path $bundle 'phase13-service-worker-bundle.ps1') -Mode IndexBundle -BundleDir $bundle
 $files = @(@(Get-MvpRequiredFiles) + @('teacher-ui-bundle-index.json','service-worker-bundle-index.json') | ForEach-Object {

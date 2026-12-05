@@ -19,7 +19,9 @@ zeroize = "1.8"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 
 [dev-dependencies]
+classmesh-network = { path = "../classmesh-network" }
 classmesh-video = { path = "../classmesh-video" }
+tokio = { version = "1", features = ["sync"] }
 
 [lints]
 workspace = true

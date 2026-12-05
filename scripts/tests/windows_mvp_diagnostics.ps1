@@ -4,6 +4,20 @@ Set-StrictMode -Version Latest
 
 $passed = 0; $failed = 0
 function Expect($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+try {
+    $hostObservation = [pscustomobject]@{
+        service = [pscustomobject]@{status='STOPPED'; process_id=0; session_id=$null; binary_matches=$true; start_name='PRIVATE_ACCOUNT'}
+        worker = [pscustomobject]@{status='NOT_RUNNING'; expected_session_id=1; candidates=@(); error='PRIVATE_PIPE'}
+        enrollment = [pscustomobject]@{
+            status='PRESENT_UNVERIFIED'; approval='UNKNOWN'; declared_not_after='2026-01-01T00:00:00Z'
+            declared_principal_id='PRIVATE_STUDENT_ID'; files=@([pscustomobject]@{status='PRESENT_UNVERIFIED'; path='PRIVATE_PATH'})
+        }
+    }
+    $shared = ConvertTo-MvpShareableObservation $hostObservation | ConvertTo-Json -Depth 7
+    Expect ($shared -notmatch 'PRIVATE_') 'diagnostics exposed identity, account, IPC data, or a private path'
+    Expect ($shared -match 'PRESENT_UNVERIFIED' -and $shared -match 'NOT_RUNNING') 'safe status was lost'
+    $passed++; Write-Host 'PASS shareable-observation'
+} catch { $failed++; Write-Host "FAIL shareable-observation : $($_.Exception.Message)" }
 function Observation {
     [pscustomobject]@{
         service = [pscustomobject]@{status='RUNNING'; binary_matches=$true; session_id=0}
