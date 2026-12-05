@@ -2,7 +2,7 @@
 //! a protected checkpoint, trusted time source, or a production trust store.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
 const DAY: u64 = 86_400;
@@ -110,6 +110,18 @@ pub(crate) fn decode(s: &str) -> Result<Vec<u8>, GrantError> {
     }
     Ok(data)
 }
+
+pub(crate) fn decode_json_object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GrantError> {
+    // Derived Serde structs accept positional arrays. Compact JWS headers are objects.
+    let first = bytes
+        .iter()
+        .copied()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+    if first != Some(b'{') {
+        return Err(GrantError::Invalid);
+    }
+    serde_json::from_slice(bytes).map_err(|_| GrantError::Invalid)
+}
 pub(crate) fn id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -167,7 +179,7 @@ pub fn verify_test_grant(
     if parts.next().is_some() {
         return Err(invalid);
     }
-    let header: Header = serde_json::from_slice(&decode(header_text)?).map_err(|_| invalid)?;
+    let header: Header = decode_json_object(&decode(header_text)?)?;
     if header.alg != "ES256" || header.kid != kid {
         return Err(invalid);
     }
@@ -203,6 +215,7 @@ pub fn verify_test_grant(
         || c.license != expected.license
         || c.sub != expected.device
         || c.role != expected.role
+        || !shape.get("cnf").is_some_and(serde_json::Value::is_object)
         || c.cnf.jkt != expected.thumbprint
         || decode(&c.cnf.jkt)?.len() != 32
         || c.features.len() > 256
