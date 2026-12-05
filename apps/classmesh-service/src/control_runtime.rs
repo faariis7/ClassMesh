@@ -550,6 +550,28 @@ struct PendingTeacherTerminal {
     reply_rx: tokio_mpsc::Receiver<TeacherInteractionDispatchOutcome>,
 }
 
+/// A Worker result does not confer Teacher authorization. Re-sample the
+/// canonical store and clock after the asynchronous Worker wait, for the
+/// exact originally admitted interaction. Never retain a policy lock over IO.
+fn teacher_interaction_result_authorized(
+    authorization: &LiveAuthorizationStore,
+    peer: EstablishedAuthenticatedPeer,
+    kind: TeacherInteractionKind,
+) -> bool {
+    let permission = match kind {
+        TeacherInteractionKind::Message => Permission::SendTeacherMessage,
+        TeacherInteractionKind::OpenTarget => Permission::OpenTarget,
+        TeacherInteractionKind::Unspecified => return false,
+    };
+    let Ok(snapshot) = authorization.snapshot() else {
+        return false;
+    };
+    let Ok(now) = unix_time_ms() else {
+        return false;
+    };
+    peer.identity.authorize(snapshot.store(), permission, now)
+}
+
 async fn wait_teacher_terminal_or_expiry(
     pending: &mut Option<PendingTeacherTerminal>,
 ) -> Option<TeacherInteractionDispatchOutcome> {
@@ -1899,6 +1921,8 @@ async fn run_established_session(
         multicast_interface,
     } = runtime;
 
+    // Keep the live source distinct from the per-envelope snapshot below.
+    let live_authorization = authorization;
     let mut guard = AuthenticatedControlGuard::new(
         peer.identity,
         session.control_session_id,
@@ -1975,6 +1999,12 @@ async fn run_established_session(
                 if result.state == TeacherInteractionState::Accepted as i32 {
                     pending_teacher_terminal = Some(pending);
                     continue;
+                }
+                if !teacher_interaction_result_authorized(
+                    live_authorization, peer, pending.kind,
+                ) {
+                    connection.close(0_u32.into(), b"Teacher interaction authorization revoked");
+                    return;
                 }
                 let Some(next_sequence) = outbound_sequence.checked_add(1) else {
                     connection.close(0_u32.into(), b"control sequence exhausted");
@@ -3283,6 +3313,12 @@ async fn run_established_session(
                         }
                     }
                 };
+                // Dispatch may have awaited a Worker while the enrolled
+                // credential expired or its exact permission was removed.
+                if !teacher_interaction_result_authorized(live_authorization, peer, kind) {
+                    connection.close(0_u32.into(), b"Teacher interaction authorization revoked");
+                    return;
+                }
                 let result = teacher_interaction_failure(kind, outcome);
                 let is_accepted = result.state == TeacherInteractionState::Accepted as i32;
                 let Some(next_sequence) = outbound_sequence.checked_add(1) else {
@@ -5367,3 +5403,7 @@ mod tests {
         assert_eq!(next_session_id(&counter), 3);
     }
 }
+
+#[cfg(test)]
+#[path = "control_runtime_terminal_authorization_tests.rs"]
+mod terminal_authorization_tests;
