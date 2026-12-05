@@ -40,6 +40,7 @@ pub mod receiver_telemetry_service_lifecycle;
 pub mod receiver_telemetry_service_runtime;
 pub mod receiver_telemetry_stream_framing;
 pub mod receiver_telemetry_transport;
+pub mod server_teacher_command;
 pub mod stream;
 pub mod system_action_execution;
 pub mod teacher_file_pull_receive;
@@ -198,13 +199,13 @@ impl HeartbeatTracker {
             });
         }
 
-        if let Some(previous) = self.last_sequence {
-            if sample.sequence <= previous {
-                return Err(HeartbeatError::NonIncreasingSequence {
-                    previous,
-                    received: sample.sequence,
-                });
-            }
+        if let Some(previous) = self.last_sequence
+            && sample.sequence <= previous
+        {
+            return Err(HeartbeatError::NonIncreasingSequence {
+                previous,
+                received: sample.sequence,
+            });
         }
 
         self.last_sequence = Some(sample.sequence);

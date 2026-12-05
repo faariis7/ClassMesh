@@ -1,6 +1,6 @@
 //! Red-first: verify a single canonical Service-owned publication source
 //! can be re-sampled and fail closed; no clipboard bytes or wire changes.
-use crate::authorization::AuthenticatedControlGuard;
+use crate::authorization::{AuthenticatedControlGuard, CommandAuthorizationError};
 use crate::clipboard_live_authority::{ClipboardAuthorityError, ClipboardAuthorityLease};
 use crate::dispatch::{
     PrivilegedControlCommand, PrivilegedDispatchError, dispatch_privileged_command,
@@ -162,6 +162,93 @@ fn new_current_policy_rejects_previously_dispatched_token_and_replay() {
         Err(ClipboardAuthorityError::AlreadyUsed)
     );
 }
+#[test]
+fn credential_expiry_retires_pending_command_and_denied_sequence_cannot_be_replayed() {
+    let mut expiring = policy(true);
+    let mut teacher = expiring.principal(principal()).unwrap().clone();
+    teacher
+        .credentials
+        .get_mut(&fingerprint())
+        .unwrap()
+        .expires_at_unix_ms = Some(151);
+    expiring.upsert(teacher).unwrap();
+    let source = LiveAuthorizationStore::new(expiring);
+    let policy_at_admission = source.snapshot().unwrap();
+    let session = session();
+    let peer = EstablishedAuthenticatedPeer {
+        identity: identity(),
+        control_session_id: 77,
+    };
+    let mut guard = AuthenticatedControlGuard::new(identity(), 77, session.negotiated.version, 1);
+    let request = envelope(2);
+    let PrivilegedControlCommand::ClipboardReadRequest(token) =
+        dispatch_privileged_command(&mut guard, policy_at_admission.store(), &request, 150)
+            .unwrap()
+    else {
+        panic!("expected the active credential to admit a command");
+    };
+    let mut lease = ClipboardAuthorityLease::issue(
+        token,
+        &guard,
+        &request,
+        &session,
+        peer,
+        policy_at_admission.store(),
+        150,
+    )
+    .unwrap();
+
+    let current = source.snapshot().unwrap();
+    assert_eq!(current.version(), policy_at_admission.version());
+    assert_eq!(
+        lease.recheck(
+            Some(current.store()),
+            Some(&session),
+            Some(peer),
+            Some(&guard),
+            Some((77, 2, 91)),
+            151,
+        ),
+        Err(ClipboardAuthorityError::NotAuthorized)
+    );
+    let mut denied = envelope(3);
+    denied.request_id = 92;
+    assert!(matches!(
+        dispatch_privileged_command(&mut guard, current.store(), &denied, 151),
+        Err(PrivilegedDispatchError::Authorization(
+            CommandAuthorizationError::Unauthorized { .. }
+        ))
+    ));
+
+    source
+        .publish_if_version(current.version(), policy(true))
+        .unwrap();
+    let restored = source.snapshot().unwrap();
+    assert_eq!(
+        lease.recheck(
+            Some(restored.store()),
+            Some(&session),
+            Some(peer),
+            Some(&guard),
+            Some((77, 2, 91)),
+            152,
+        ),
+        Err(ClipboardAuthorityError::AlreadyUsed)
+    );
+    assert!(matches!(
+        dispatch_privileged_command(&mut guard, restored.store(), &denied, 152),
+        Err(PrivilegedDispatchError::Authorization(
+            CommandAuthorizationError::NonIncreasingSequence {
+                previous: 3,
+                received: 3
+            }
+        ))
+    ));
+    let mut fresh = envelope(4);
+    fresh.request_id = 93;
+    assert!(dispatch_privileged_command(&mut guard, restored.store(), &fresh, 152).is_ok());
+}
+
 #[test]
 fn revoked_credential_in_published_state_denies_existing_authenticated_identity() {
     let source = LiveAuthorizationStore::new(policy(true));
