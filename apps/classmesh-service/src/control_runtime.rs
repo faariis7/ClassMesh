@@ -563,6 +563,16 @@ fn teacher_interaction_result_authorized(
         TeacherInteractionKind::OpenTarget => Permission::OpenTarget,
         TeacherInteractionKind::Unspecified => return false,
     };
+    live_peer_authorized(authorization, peer, permission)
+}
+
+/// Check the currently enrolled credential and the exact permission at
+/// a deferred authorization boundary. No policy lock is held over IO.
+fn live_peer_authorized(
+    authorization: &LiveAuthorizationStore,
+    peer: EstablishedAuthenticatedPeer,
+    permission: Permission,
+) -> bool {
     let Ok(snapshot) = authorization.snapshot() else {
         return false;
     };
@@ -3399,6 +3409,21 @@ async fn run_established_session(
                             connection.close(0_u32.into(), b"invalid file transfer status");
                             return;
                         }
+                        // Accepted/Progress can read another source frame.
+                        // An authenticated but no-longer-authorized receiver
+                        // must not initiate that work. Terminal status still
+                        // routes for ownership-bound source cleanup.
+                        if matches!(
+                            FileTransferState::try_from(status.state),
+                            Ok(FileTransferState::Accepted | FileTransferState::Progress)
+                        ) && !live_peer_authorized(
+                            live_authorization,
+                            peer,
+                            Permission::ReceiveFile,
+                        ) {
+                            connection.close(0_u32.into(), b"file pull authorization revoked");
+                            return;
+                        }
                         FileTransferDispatchPayload::Status(status.clone())
                     }
                     _ => {
@@ -3465,6 +3490,15 @@ async fn run_established_session(
                         FileTransferDispatchOutcome::ServiceUnavailable
                     }
                 };
+                // The source may have produced metadata or content after
+                // the credential expired or ReceiveFile was removed. The
+                // earlier inbound admission cannot authorize this egress.
+                if matches!(&outcome, FileTransferDispatchOutcome::Outbound(_))
+                    && !live_peer_authorized(live_authorization, peer, Permission::ReceiveFile)
+                {
+                    connection.close(0_u32.into(), b"file pull authorization revoked");
+                    return;
+                }
                 let Some(response_payload) = file_transfer_response_payload(&transfer_id, outcome)
                 else {
                     continue;
@@ -5407,3 +5441,7 @@ mod tests {
 #[cfg(test)]
 #[path = "control_runtime_terminal_authorization_tests.rs"]
 mod terminal_authorization_tests;
+
+#[cfg(test)]
+#[path = "control_runtime_file_pull_authorization_tests.rs"]
+mod file_pull_authorization_tests;
