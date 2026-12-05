@@ -13,6 +13,12 @@ use classmesh_security::commercial_grant;
 use classmesh_security::commercial_checkpoint;
 ```
 ```compile_fail
+use classmesh_security::commercial_committed_session;
+```
+```compile_fail
+use classmesh_security::commercial_retained_state;
+```
+```compile_fail
 use classmesh_security::commercial_protected_reference;
 ```
 ```compile_fail
@@ -33,11 +39,15 @@ pub mod classroom_policy_preview;
 #[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_checkpoint;
 #[cfg(feature = "experimental-commercial-synthetic")]
+pub mod commercial_committed_session;
+#[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_grant;
 #[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_proof_intent;
 #[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_protected_reference;
+#[cfg(feature = "experimental-commercial-synthetic")]
+pub mod commercial_retained_state;
 #[cfg(feature = "experimental-commercial-synthetic")]
 pub mod commercial_session_veto;
 #[cfg(feature = "experimental-commercial-synthetic")]
