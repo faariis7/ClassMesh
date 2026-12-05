@@ -2,11 +2,11 @@
 //! a protected checkpoint, trusted time source, or a production trust store.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
 const DAY: u64 = 86_400;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum GrantRole {
     Teacher,

@@ -887,9 +887,11 @@ version = "0.0.1"
 name = "classmesh-win32"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "classmesh-identity-win",
  "classmesh-security",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
