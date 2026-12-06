@@ -4063,6 +4063,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn committed_administrative_replies_stop_waiting_with_open_senders() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let committed = || {
+                let commit = SystemActionCommit::pending();
+                assert!(commit.try_commit());
+                commit
+            };
+            let (system_tx, mut system_rx) = oneshot::channel();
+            let (clipboard_tx, mut clipboard_rx) = oneshot::channel();
+            let (file_tx, mut file_rx) = oneshot::channel();
+            let guard = Duration::from_secs(1);
+            let (system, clipboard, file) = tokio::join!(
+                tokio::time::timeout(
+                    SYSTEM_ACTION_REPLY_TIMEOUT + guard,
+                    await_system_action_dispatch(committed(), &mut system_rx),
+                ),
+                tokio::time::timeout(
+                    CLIPBOARD_READ_REPLY_TIMEOUT + guard,
+                    await_clipboard_read_dispatch(committed(), &mut clipboard_rx),
+                ),
+                tokio::time::timeout(
+                    FILE_TRANSFER_REPLY_TIMEOUT + guard,
+                    await_file_transfer_dispatch(committed(), &mut file_rx),
+                ),
+            );
+            drop((system_tx, clipboard_tx, file_tx));
+            assert_eq!(
+                [system.is_ok(), clipboard.is_ok(), file.is_ok()],
+                [true; 3],
+                "System Actions, Clipboard and File Transfer must stop waiting without a reply",
+            );
+        });
+    }
+
+    #[test]
     fn outbound_playback_diagnostic_age_rejects_clock_regression_and_expiry() {
         use classmesh_control::receiver_telemetry_service_runtime::MAX_SERVICE_DIAGNOSTIC_AGE;
         let accepted_at = Instant::now();
