@@ -31,6 +31,7 @@ enum MissingReply {
     Dropped,
     DroppedAfterAccepted,
     DisconnectedBeforeCommit,
+    UncommittedTimeout,
 }
 
 async fn assert_heartbeat_ack(
@@ -284,6 +285,17 @@ fn run_interaction(
                     assert!(matches!(dispatch_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
                     return;
                 }
+                if matches!(missing_reply, Some(MissingReply::UncommittedTimeout)) {
+                    let response = channel.receive().await.unwrap();
+                    assert_eq!(response.request_id, 91);
+                    assert!(matches!(response.payload, Some(control_envelope::Payload::TeacherInteractionResult(result))
+                        if result.state == TeacherInteractionState::Failed as i32
+                            && result.diagnostic == "teacher_interaction.service_timeout"));
+                    assert!(!dispatch.commit.try_commit());
+                    assert_heartbeat_ack(&mut channel, &session, 3).await;
+                    client_conn.close(0_u32.into(), b"uncommitted deadline checked");
+                    return;
+                }
                 assert!(dispatch.commit.try_commit());
                 if accepted_first {
                     dispatch.reply_tx.send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
@@ -316,7 +328,7 @@ fn run_interaction(
                             drop(dispatch.reply_tx);
                             None
                         }
-                        MissingReply::DisconnectedBeforeCommit => unreachable!(),
+                        MissingReply::DisconnectedBeforeCommit | MissingReply::UncommittedTimeout => unreachable!(),
                     };
                     let mut sequence = 4;
                     let mut concurrent_sequence = 3;
@@ -508,6 +520,16 @@ fn lost_terminal_reply_after_accepted_retires_the_route() {
     );
 }
 
+#[test]
+fn teacher_admission_expiry_cancels_before_commit_on_actual_route() {
+    run_interaction(
+        TeacherInteractionKind::Message,
+        PolicyChange::Unchanged,
+        false,
+        Some(MissingReply::UncommittedTimeout),
+    );
+}
+
 #[derive(Clone, Copy)]
 enum MediaOfferKind {
     Focused,
@@ -521,11 +543,21 @@ async fn fixture_send(
     sequence: u64,
     payload: control_envelope::Payload,
 ) {
+    fixture_send_correlated(channel, session, sequence, sequence, payload).await;
+}
+
+async fn fixture_send_correlated(
+    channel: &mut ControlChannel,
+    session: &EstablishedControlSession,
+    sequence: u64,
+    request_id: u64,
+    payload: control_envelope::Payload,
+) {
     channel
         .send(&ControlEnvelope {
             control_session_id: session.control_session_id,
             sequence,
-            request_id: sequence,
+            request_id,
             protocol_version: Some(WireProtocolVersion {
                 major: u32::from(session.negotiated.version.major),
                 minor: u32::from(session.negotiated.version.minor),
@@ -552,13 +584,25 @@ async fn fixture_dispatch<T>(rx: &mpsc::Receiver<T>) -> T {
     .expect("the established loop must dispatch the authorized fixture")
 }
 
-fn media_committed_reply_is_bounded(kind: MediaOfferKind) {
+#[derive(Clone, Copy)]
+enum MediaReplyCase {
+    Silent,
+    Dropped,
+    Delayed,
+    Disconnected,
+    Revoked,
+    WorkerReplaced,
+    Stopped,
+    KeyRevoked,
+}
+
+fn run_media_fixture(kind: MediaOfferKind, reply_case: MediaReplyCase) {
     use classmesh_control::stream::{
         UDP_UNICAST_PARAMETERS_VERSION, udp_multicast_transport_parameters,
     };
     use classmesh_protocol::control_wire::{
-        PresentationKeyGrant, PresentationStart, StreamOffer, VideoCodec, VideoProfile,
-        control_envelope::Payload,
+        PresentationKeyGrant, PresentationStart, PresentationStop, StreamOffer, VideoCodec,
+        VideoProfile, control_envelope::Payload,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -597,7 +641,7 @@ fn media_committed_reply_is_bounded(kind: MediaOfferKind) {
             owner: Arc::new(AtomicU64::new(0)),
         };
         let (key_install_tx, key_rx) = mpsc::sync_channel(1);
-        let (key_clear_tx, _key_clear_rx) = mpsc::sync_channel(1);
+        let (key_clear_tx, key_clear_rx) = mpsc::sync_channel(1);
         let (multicast_start_tx, multicast_rx) = mpsc::sync_channel(1);
         let (unicast_start_tx, unicast_rx) = mpsc::sync_channel(1);
         let presentation_dispatch = PresentationDispatchChannels {
@@ -625,12 +669,13 @@ fn media_committed_reply_is_bounded(kind: MediaOfferKind) {
             multicast_interface: Some(Ipv4Addr::new(192, 0, 2, 1)),
         };
         let service = serve_fixture(&server_conn, &config, &initial, runtime);
-        let client = async {
-            let mut channel = ControlChannel::open(&client_conn, DEFAULT_IO_TIMEOUT).await.unwrap();
-            let session = client_hello(&mut channel, &ControlHello {
+        let client_fixture = async {
+            let hello = ControlHello {
                 principal_id: teacher.id, role: ControlRole::Teacher, version: PROTOCOL_VERSION,
                 capabilities, hostname: "media-start-fixture".into(), app_version: "0.0.1".into(),
-            }).await.unwrap();
+            };
+            let mut channel = ControlChannel::open(&client_conn, DEFAULT_IO_TIMEOUT).await.unwrap();
+            let session = client_hello(&mut channel, &hello).await.unwrap();
             let presentation = !matches!(kind, MediaOfferKind::Focused);
             let stream_id = 7;
             let mut sequence = 2;
@@ -645,6 +690,18 @@ fn media_committed_reply_is_bounded(kind: MediaOfferKind) {
                     presentation_id: 42, stream_id, epoch: 1, key_material: vec![7; 32],
                 })).await;
                 let key = fixture_dispatch(&key_rx).await;
+                if matches!(reply_case, MediaReplyCase::KeyRevoked) {
+                    let mut teacher = teacher.clone();
+                    assert!(teacher.permissions.remove(&Permission::StartPresentation));
+                    let mut updated = initial.clone();
+                    updated.upsert(teacher).unwrap();
+                    authorization.publish_if_version(1, updated).unwrap();
+                    key.reply_tx.send(Ok(key.install.binding())).unwrap();
+                    assert!(channel.receive().await.is_err(), "revoked Teacher must receive no key ACK");
+                    assert!(matches!(client_conn.closed().await, quinn::ConnectionError::ApplicationClosed(close)
+                        if close.reason.as_ref() == b"presentation key authorization revoked"));
+                    return;
+                }
                 key.reply_tx.send(Ok(key.install.binding())).unwrap();
                 assert!(matches!(channel.receive().await.unwrap().payload, Some(Payload::PresentationKeyAck(_))));
                 sequence += 1;
@@ -654,14 +711,15 @@ fn media_committed_reply_is_bounded(kind: MediaOfferKind) {
                     udp_multicast_transport_parameters(Ipv4Addr::new(239, 10, 20, 30), 50_000).unwrap().to_vec()),
                 _ => (WireMediaTransport::UdpUnicast, vec![UDP_UNICAST_PARAMETERS_VERSION, 0xc3, 0x50]),
             };
-            fixture_send(&mut channel, &session, sequence, Payload::StreamOffer(StreamOffer {
+            let offer = StreamOffer {
                 stream_id,
                 kind: if presentation { WireStreamKind::TeacherPresentation } else { WireStreamKind::Interactive } as i32,
                 transport: transport as i32,
                 profile: Some(VideoProfile { width: 1280, height: 720, fps: 30, bitrate_kbps: 2_500, codec: VideoCodec::H264 as i32 }),
                 transport_parameters,
-            })).await;
-            let (commit, reply) = match kind {
+            };
+            fixture_send(&mut channel, &session, sequence, Payload::StreamOffer(offer.clone())).await;
+            let (commit, mut reply) = match kind {
                 MediaOfferKind::Focused => {
                     let dispatch = fixture_dispatch(&focused_rx).await;
                     (dispatch.commit, dispatch.reply_tx)
@@ -676,30 +734,188 @@ fn media_committed_reply_is_bounded(kind: MediaOfferKind) {
                 }
             };
             assert!(commit.try_commit());
-            let closed = tokio::time::timeout(Duration::from_secs(20), client_conn.closed())
-                .await.expect("a committed media start with a silent dispatcher must have a control-side bound");
-            assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(close)
-                if close.reason.as_ref() == b"media start result unknown" && close.error_code == SERVICE_RECONNECT_CODE.into()));
-            assert!(channel.receive().await.is_err(), "unknown startup must emit no StreamAnswer");
-            assert!(reply.send(Ok(())).is_err(), "the retired route must ignore late confirmation");
-            assert!(!commit.try_commit());
+            match reply_case {
+                MediaReplyCase::Silent => {
+                    let mut heartbeat_sequence = sequence + 1;
+                    let closed = tokio::time::timeout(Duration::from_secs(20), async {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                cause = client_conn.closed() => break cause,
+                                _ = tokio::time::sleep(DEFAULT_HEARTBEAT_INTERVAL) => {
+                                    assert_heartbeat_ack(&mut channel, &session, heartbeat_sequence).await;
+                                    heartbeat_sequence += 1;
+                                }
+                            }
+                        }
+                    }).await.expect("a committed media start with a silent dispatcher must have a control-side bound");
+                    assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(close)
+                        if close.reason.as_ref() == b"media start result unknown" && close.error_code == SERVICE_RECONNECT_CODE.into()));
+                    assert!(channel.receive().await.is_err(), "unknown startup must emit no StreamAnswer");
+                    assert!(reply.send(Ok(())).is_err(), "the retired route must ignore late confirmation");
+                    assert!(!commit.try_commit());
+                }
+                MediaReplyCase::Dropped => {
+                    drop(reply);
+                    assert!(channel.receive().await.is_err(), "a dropped committed reply has no known result");
+                    let closed = client_conn.closed().await;
+                    assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(close)
+                        if close.reason.as_ref() == b"media start result unknown"));
+                }
+                MediaReplyCase::Delayed => {
+                    fixture_send_correlated(&mut channel, &session, sequence + 1, sequence, Payload::StreamOffer(offer)).await;
+                    assert_heartbeat_ack(&mut channel, &session, sequence + 2).await;
+                    tokio::time::sleep(MEDIA_START_ADMISSION_TIMEOUT + Duration::from_millis(40)).await;
+                    reply.send(Ok(())).unwrap();
+                    let answer = channel.receive().await.unwrap();
+                    assert_eq!(answer.request_id, sequence);
+                    assert!(matches!(answer.payload, Some(Payload::StreamAnswer(answer)) if answer.accepted && answer.stream_id == stream_id));
+                    assert_heartbeat_ack(&mut channel, &session, sequence + 3).await;
+                    client_conn.close(0_u32.into(), b"confirmed media fixture complete");
+                }
+                MediaReplyCase::Disconnected => {
+                    client_conn.close(0_u32.into(), b"media fixture disconnected");
+                    reply.closed().await;
+                    assert!(reply.send(Ok(())).is_err());
+                }
+                MediaReplyCase::Revoked => {
+                    let mut teacher = teacher.clone();
+                    assert!(teacher.permissions.remove(&Permission::StartPresentation));
+                    let mut updated = initial.clone();
+                    updated.upsert(teacher).unwrap();
+                    authorization.publish_if_version(1, updated).unwrap();
+                    reply.send(Ok(())).unwrap();
+                    assert!(channel.receive().await.is_err(), "revoked Teacher must receive no StreamAnswer");
+                    assert!(matches!(client_conn.closed().await, quinn::ConnectionError::ApplicationClosed(close)
+                        if close.reason.as_ref() == b"media start authorization revoked"));
+                }
+                MediaReplyCase::WorkerReplaced => {
+                    worker_capabilities.activate(2, 56, 1);
+                    assert!(channel.receive().await.is_err());
+                    assert!(reply.send(Ok(())).is_err(), "the stale Worker result must be dropped");
+                }
+                MediaReplyCase::KeyRevoked => unreachable!("key case ends before the media offer"),
+                MediaReplyCase::Stopped => {
+                    fixture_send(&mut channel, &session, sequence + 1, Payload::PresentationStop(PresentationStop {
+                        presentation_id: 42,
+                    })).await;
+                    let status = channel.receive().await.unwrap();
+                    assert_eq!(status.request_id, sequence + 1);
+                    assert!(matches!(status.payload, Some(Payload::PresentationStatus(status))
+                        if status.state == WirePresentationState::Stopped as i32));
+                    assert!(reply.send(Ok(())).is_err());
+                    assert_heartbeat_ack(&mut channel, &session, sequence + 2).await;
+                    client_conn.close(0_u32.into(), b"stop fixture finished");
+                }
+            }
+            assert!(matches!(focused_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(matches!(unicast_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(matches!(multicast_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         };
-        tokio::time::timeout(Duration::from_secs(28), async { tokio::join!(service, client); })
+        tokio::time::timeout(Duration::from_secs(28), async { tokio::join!(service, client_fixture); })
             .await.expect("bounded loopback fixture");
+        if matches!(kind, MediaOfferKind::Focused) {
+            assert!(!media.is_owner(77));
+            assert_eq!(media.released_session_floor.load(Ordering::Acquire), 77);
+        } else {
+            assert!(presentation.owner().is_none());
+            let key = key_clear_rx.try_recv().expect("exact key must be queued for clear");
+            assert_eq!((key.control_session_id, key.presentation_id, key.stream_id, key.epoch), (77, 42, 7, 1));
+        }
+        if matches!(reply_case, MediaReplyCase::Silent) && matches!(kind, MediaOfferKind::Focused) {
+            let recovered_config = ServerHelloConfig {
+                local_version: config.local_version,
+                local_capabilities: config.local_capabilities.clone(),
+                control_session_id: 78,
+            };
+            let (reconnected, server_side) = tokio::try_join!(
+                connect(&client, address, "classmesh.local"), accept(&server)
+            ).unwrap();
+            tokio::join!(serve_fixture(&server_side, &recovered_config, &initial, runtime), async {
+                let mut channel = ControlChannel::open(&reconnected, DEFAULT_IO_TIMEOUT).await.unwrap();
+                let session = client_hello(&mut channel, &ControlHello {
+                    principal_id: teacher.id, role: ControlRole::Teacher, version: PROTOCOL_VERSION,
+                    capabilities: config.local_capabilities, hostname: "media-reconnect-fixture".into(), app_version: "0.0.1".into(),
+                }).await.unwrap();
+                assert_eq!(session.control_session_id, 78);
+                assert_heartbeat_ack(&mut channel, &session, 2).await;
+                assert!(matches!(focused_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                reconnected.close(0_u32.into(), b"fresh route checked");
+            });
+        }
     });
 }
 
 #[test]
 fn focused_start_silent_dispatch_retires_established_route() {
-    media_committed_reply_is_bounded(MediaOfferKind::Focused);
+    run_media_fixture(MediaOfferKind::Focused, MediaReplyCase::Silent);
 }
 
 #[test]
 fn unicast_start_silent_dispatch_retires_established_route() {
-    media_committed_reply_is_bounded(MediaOfferKind::PresentationUnicast);
+    run_media_fixture(MediaOfferKind::PresentationUnicast, MediaReplyCase::Silent);
 }
 
 #[test]
 fn multicast_start_silent_dispatch_retires_established_route() {
-    media_committed_reply_is_bounded(MediaOfferKind::PresentationMulticast);
+    run_media_fixture(
+        MediaOfferKind::PresentationMulticast,
+        MediaReplyCase::Silent,
+    );
+}
+
+#[test]
+fn media_starts_preserve_real_delayed_replies_and_ignore_duplicate_dispatch() {
+    for kind in [
+        MediaOfferKind::Focused,
+        MediaOfferKind::PresentationUnicast,
+        MediaOfferKind::PresentationMulticast,
+    ] {
+        run_media_fixture(kind, MediaReplyCase::Delayed);
+    }
+}
+
+#[test]
+fn media_start_dropped_committed_reply_has_no_stream_answer() {
+    run_media_fixture(MediaOfferKind::Focused, MediaReplyCase::Dropped);
+}
+
+#[test]
+fn presentation_start_disconnect_releases_session_and_key() {
+    run_media_fixture(
+        MediaOfferKind::PresentationUnicast,
+        MediaReplyCase::Disconnected,
+    );
+}
+
+#[test]
+fn presentation_start_rechecks_exact_permission_before_answer() {
+    run_media_fixture(
+        MediaOfferKind::PresentationMulticast,
+        MediaReplyCase::Revoked,
+    );
+}
+
+#[test]
+fn presentation_start_ignores_result_after_worker_generation_changes() {
+    run_media_fixture(
+        MediaOfferKind::PresentationUnicast,
+        MediaReplyCase::WorkerReplaced,
+    );
+}
+
+#[test]
+fn presentation_stop_retires_pending_start_without_blocking_control() {
+    run_media_fixture(
+        MediaOfferKind::PresentationMulticast,
+        MediaReplyCase::Stopped,
+    );
+}
+
+#[test]
+fn presentation_key_ack_rechecks_permission_after_worker_install() {
+    run_media_fixture(
+        MediaOfferKind::PresentationUnicast,
+        MediaReplyCase::KeyRevoked,
+    );
 }

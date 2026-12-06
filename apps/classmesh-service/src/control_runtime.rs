@@ -28,8 +28,8 @@ use classmesh_control::handshake::{
 use classmesh_control::live_authorization::LiveAuthorizationStore;
 use classmesh_control::presentation_state::{PresentationOwnership, PresentationOwnershipError};
 use classmesh_control::quic::{
-    ControlChannel, ControlTransportError, DEFAULT_IO_TIMEOUT, SERVICE_RECONNECT_CODE,
-    enrolled_server_config_with_resolver,
+    ControlChannel, ControlSendHalf, ControlTransportError, DEFAULT_IO_TIMEOUT,
+    SERVICE_RECONNECT_CODE, enrolled_server_config_with_resolver,
 };
 use classmesh_control::receiver_playback_diagnostic_wire::build_after_authorized_teacher;
 use classmesh_control::receiver_telemetry_service_runtime::{
@@ -40,7 +40,9 @@ use classmesh_control::stream::{
     peer_bound_udp_unicast_destination, stream_profile_to_wire, validate_interactive_stream_offer,
     validate_presentation_stream_offer, validate_presentation_unicast_fallback_offer,
 };
-use classmesh_control::{DEFAULT_OFFLINE_AFTER, HeartbeatSample, HeartbeatTracker};
+use classmesh_control::{
+    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_OFFLINE_AFTER, HeartbeatSample, HeartbeatTracker,
+};
 use classmesh_core::adaptation::{
     AdaptationPolicy, FocusedProfileController, HysteresisConfig, QualityTier,
 };
@@ -86,7 +88,10 @@ const CONFIG_VERSION: u32 = 1;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const PRESENTATION_KEY_INSTALL_TIMEOUT: Duration = Duration::from_secs(1);
-const PRESENTATION_START_TIMEOUT: Duration = Duration::from_secs(1);
+const MEDIA_START_ADMISSION_TIMEOUT: Duration = Duration::from_secs(1);
+/// The Worker watchdog is authoritative for Presentation. The control fallback
+/// includes queue admission and one heartbeat interval for IPC and reply delivery.
+pub(crate) const PRESENTATION_WORKER_TERMINAL_TIMEOUT: Duration = Duration::from_secs(15);
 // An accepted focused feedback sample expires independently of control heartbeat.
 const FOCUSED_FEEDBACK_MAX_SILENCE: Duration = Duration::from_secs(2);
 const SYSTEM_ACTION_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1854,19 +1859,7 @@ async fn run_listener(
                                 },
                             )
                             .await;
-                            let _ = input.release_owner(session.control_session_id);
-                            let _ = presentation.release_session(
-                                peer.identity.principal_id(),
-                                session.control_session_id,
-                            );
-                            let _ = file_transfers
-                                .pull_owner
-                                .release(session.control_session_id);
-                            if media.release_owner(session.control_session_id) {
-                                media
-                                    .released_session_floor
-                                    .fetch_max(session.control_session_id, Ordering::AcqRel);
-                            }
+
                         }
                         Err(error) => {
                             eprintln!(
@@ -1915,33 +1908,159 @@ impl Drop for ReceivePumpGuard {
     }
 }
 
-async fn await_presentation_start(
-    commit: MediaStartCommit,
-    reply_rx: &mut oneshot::Receiver<Result<(), String>>,
-) -> Result<(), String> {
-    match tokio::time::timeout(PRESENTATION_START_TIMEOUT, &mut *reply_rx).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err("control.presentation.start_reply_dropped".to_owned()),
-        Err(_) if commit.cancel() => Err("control.presentation.start_timeout".to_owned()),
-        Err(_) if commit.is_committed() => reply_rx
-            .await
-            .unwrap_or_else(|_| Err("control.presentation.start_reply_dropped".to_owned())),
-        Err(_) => Err("control.presentation.start_cancelled".to_owned()),
+struct EstablishedSessionResources<'a> {
+    runtime: EstablishedSessionRuntime<'a>,
+    principal_id: PrincipalId,
+    session_id: u64,
+}
+
+impl Drop for EstablishedSessionResources<'_> {
+    fn drop(&mut self) {
+        let _ = self.runtime.input.release_owner(self.session_id);
+        let _ = self
+            .runtime
+            .presentation
+            .release_session(self.principal_id, self.session_id);
+        let _ = self
+            .runtime
+            .file_transfers
+            .pull_owner
+            .release(self.session_id);
+        if self.runtime.media.release_owner(self.session_id) {
+            self.runtime
+                .media
+                .released_session_floor
+                .fetch_max(self.session_id, Ordering::AcqRel);
+        }
     }
 }
 
-async fn await_live_presentation_start(
-    connection: &quinn::Connection,
+struct PendingMediaStart {
+    request_id: u64,
+    stream_id: u64,
+    key_binding: Option<PresentationKeyInstallBinding>,
+    supported_transports: Vec<i32>,
     commit: MediaStartCommit,
-    reply_rx: &mut oneshot::Receiver<Result<(), String>>,
-) -> Result<(), String> {
-    tokio::select! {
-        result = await_presentation_start(commit.clone(), reply_rx) => result,
-        _ = connection.closed() => {
-            commit.cancel();
-            Err("control.presentation.start_disconnected".to_owned())
+    reply_rx: oneshot::Receiver<Result<(), String>>,
+    deadline: tokio::time::Instant,
+    completion_deadline: tokio::time::Instant,
+}
+
+impl PendingMediaStart {
+    fn new(
+        request_id: u64,
+        stream_id: u64,
+        key_binding: Option<PresentationKeyInstallBinding>,
+        supported_transports: Vec<i32>,
+        commit: MediaStartCommit,
+        reply_rx: oneshot::Receiver<Result<(), String>>,
+    ) -> Self {
+        let deadline = tokio::time::Instant::now() + MEDIA_START_ADMISSION_TIMEOUT;
+        let completion_deadline = deadline
+            + DEFAULT_HEARTBEAT_INTERVAL
+            + if key_binding.is_some() {
+                PRESENTATION_WORKER_TERMINAL_TIMEOUT
+            } else {
+                Duration::ZERO
+            };
+        Self {
+            request_id,
+            stream_id,
+            key_binding,
+            supported_transports,
+            commit,
+            reply_rx,
+            deadline,
+            completion_deadline,
         }
     }
+
+    fn permission(&self) -> Permission {
+        if self.key_binding.is_some() {
+            Permission::StartPresentation
+        } else {
+            Permission::ViewInteractive
+        }
+    }
+
+    fn settle(&mut self, reply: DispatchReply<Result<(), String>>) -> MediaStartReply {
+        let diagnostic = match reply {
+            DispatchReply::Received(result) => return MediaStartReply::Known(result),
+            DispatchReply::Dropped => "start_reply_dropped",
+            DispatchReply::TimedOut => "start_timeout",
+        };
+        if !self.commit.cancel() && self.commit.is_committed() {
+            if matches!(reply, DispatchReply::TimedOut) && self.deadline < self.completion_deadline
+            {
+                self.deadline = self.completion_deadline;
+                return MediaStartReply::Waiting;
+            }
+            return MediaStartReply::Unknown;
+        }
+        let prefix = if self.key_binding.is_some() {
+            "control.presentation"
+        } else {
+            "control.media"
+        };
+        MediaStartReply::Known(Err(format!("{prefix}.{diagnostic}")))
+    }
+}
+
+impl Drop for PendingMediaStart {
+    fn drop(&mut self) {
+        self.commit.cancel();
+    }
+}
+
+enum MediaStartReply {
+    Waiting,
+    Known(Result<(), String>),
+    Unknown,
+}
+
+async fn wait_media_start(
+    pending: &mut Option<PendingMediaStart>,
+) -> DispatchReply<Result<(), String>> {
+    let Some(pending) = pending else {
+        return std::future::pending().await;
+    };
+    let deadline = pending.deadline;
+    receive_dispatch_reply(deadline, async { (&mut pending.reply_rx).await.ok() }).await
+}
+
+async fn send_stream_answer(
+    connection: &quinn::Connection,
+    send: &mut ControlSendHalf,
+    session: &EstablishedControlSession,
+    outbound_sequence: &mut u64,
+    request_id: u64,
+    answer: StreamAnswer,
+) -> bool {
+    let Some(sequence) = outbound_sequence.checked_add(1) else {
+        eprintln!("ClassMesh control session closed: control.sequence.exhausted");
+        connection.close(0_u32.into(), b"control sequence exhausted");
+        return false;
+    };
+    let response = ControlEnvelope {
+        control_session_id: session.control_session_id,
+        sequence,
+        protocol_version: Some(WireProtocolVersion {
+            major: u32::from(session.negotiated.version.major),
+            minor: u32::from(session.negotiated.version.minor),
+        }),
+        request_id,
+        payload: Some(control_envelope::Payload::StreamAnswer(answer)),
+    };
+    if let Err(error) = send.send(&response).await {
+        eprintln!(
+            "ClassMesh stream answer failed: {}",
+            transport_diagnostic_code(&error)
+        );
+        connection.close(0_u32.into(), b"stream answer failed");
+        return false;
+    }
+    *outbound_sequence = sequence;
+    true
 }
 
 async fn run_established_session(
@@ -1952,6 +2071,11 @@ async fn run_established_session(
     runtime: EstablishedSessionRuntime<'_>,
 ) {
     const HELLO_SEQUENCE: u64 = 1;
+    let _resources = EstablishedSessionResources {
+        runtime,
+        principal_id: peer.identity.principal_id(),
+        session_id: session.control_session_id,
+    };
     let EstablishedSessionRuntime {
         authorization,
         input,
@@ -2006,6 +2130,8 @@ async fn run_established_session(
     });
     let _receive_pump = ReceivePumpGuard(receive_pump);
     let mut pending_teacher_reply: Option<PendingTeacherReply> = None;
+    let mut pending_media_start: Option<PendingMediaStart> = None;
+    let mut last_dispatched_media_request = None;
     let mut presentation_epoch = None;
     let mut worker_tick = tokio::time::interval(Duration::from_millis(250));
     worker_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2028,6 +2154,61 @@ async fn run_established_session(
         }
         let mut envelope = tokio::select! {
             _ = worker_tick.tick(), if teacher => continue,
+            _ = connection.closed() => return,
+            reply = wait_media_start(&mut pending_media_start) => {
+                if retire_route(presentation_epoch) {
+                    return;
+                }
+                let Some(mut pending) = pending_media_start.take() else {
+                    continue;
+                };
+                let outcome = match pending.settle(reply) {
+                    MediaStartReply::Waiting => {
+                        pending_media_start = Some(pending);
+                        continue;
+                    }
+                    MediaStartReply::Unknown => {
+                        connection.close(SERVICE_RECONNECT_CODE.into(), b"media start result unknown");
+                        return;
+                    }
+                    MediaStartReply::Known(outcome) => outcome,
+                };
+                if !live_peer_authorized(live_authorization, peer, pending.permission()) {
+                    connection.close(0_u32.into(), b"media start authorization revoked");
+                    return;
+                }
+                if let Some(binding) = pending.key_binding
+                    && (worker_key_lease.binding != Some(binding)
+                        || !presentation.matches_owner(
+                            peer.identity.principal_id(),
+                            binding.control_session_id,
+                            binding.presentation_id,
+                            u64::from(binding.stream_id),
+                        ))
+                {
+                    connection.close(SERVICE_RECONNECT_CODE.into(), b"media start binding retired");
+                    return;
+                }
+                if pending.key_binding.is_none() {
+                    if outcome.is_ok() {
+                        focused_adaptation.bind_stream(pending.stream_id);
+                    } else {
+                        let _ = media.release_owner(session.control_session_id);
+                    }
+                }
+                let answer = StreamAnswer {
+                    stream_id: pending.stream_id,
+                    accepted: outcome.is_ok(),
+                    rejection_reason: outcome.err().unwrap_or_default(),
+                    supported_transports: std::mem::take(&mut pending.supported_transports),
+                };
+                if !send_stream_answer(
+                    connection, &mut send, session, &mut outbound_sequence, pending.request_id, answer,
+                ).await {
+                    return;
+                }
+                continue;
+            }
             reply = wait_teacher_reply_or_expiry(&mut pending_teacher_reply) => {
                 if retire_route(presentation_epoch) {
                     return;
@@ -2452,7 +2633,27 @@ async fn run_established_session(
                     return;
                 }
 
-                let answer = if presentation_offer {
+                // A retry of the same dispatch must not get a second reply or Worker start.
+                if pending_media_start
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id == envelope.request_id)
+                    || (envelope.request_id != 0
+                        && last_dispatched_media_request == Some(envelope.request_id))
+                {
+                    continue;
+                }
+                let answer = if pending_media_start.is_some() {
+                    StreamAnswer {
+                        stream_id: offer.stream_id,
+                        accepted: false,
+                        rejection_reason: "control.media.start_busy".to_owned(),
+                        supported_transports: if presentation_offer {
+                            negotiated_presentation_transports(&session.negotiated.capabilities)
+                        } else {
+                            negotiated_interactive_transports(&session.negotiated.capabilities)
+                        },
+                    }
+                } else if presentation_offer {
                     let supported =
                         negotiated_presentation_transports(&session.negotiated.capabilities);
                     match validate_presentation_offer_for_dispatch(
@@ -2547,8 +2748,7 @@ async fn run_established_session(
                                                         interface,
                                                         teacher_source,
                                                     };
-                                                    let (reply_tx, mut reply_rx) =
-                                                        oneshot::channel();
+                                                    let (reply_tx, reply_rx) = oneshot::channel();
                                                     let commit = MediaStartCommit::pending();
                                                     match presentation_dispatch
                                                         .multicast_start_tx
@@ -2561,12 +2761,16 @@ async fn run_established_session(
                                                             },
                                                         ) {
                                                         Ok(()) => {
-                                                            await_live_presentation_start(
-                                                                connection,
+                                                            last_dispatched_media_request = Some(envelope.request_id);
+                                                            pending_media_start = Some(PendingMediaStart::new(
+                                                                envelope.request_id,
+                                                                validated_stream_id,
+                                                                Some(key_binding),
+                                                                supported,
                                                                 commit,
-                                                                &mut reply_rx,
-                                                            )
-                                                            .await
+                                                                reply_rx,
+                                                            ));
+                                                            continue;
                                                         }
                                                         Err(mpsc::TrySendError::Full(_)) => Err(
                                                             "control.presentation.start_backpressure"
@@ -2595,7 +2799,7 @@ async fn run_established_session(
                                                 port: validated.port,
                                                 teacher_source: connection.remote_address().ip(),
                                             };
-                                            let (reply_tx, mut reply_rx) = oneshot::channel();
+                                            let (reply_tx, reply_rx) = oneshot::channel();
                                             let commit = MediaStartCommit::pending();
                                             match presentation_dispatch.unicast_start_tx.try_send(
                                                 PresentationUnicastStartDispatch {
@@ -2606,12 +2810,18 @@ async fn run_established_session(
                                                 },
                                             ) {
                                                 Ok(()) => {
-                                                    await_live_presentation_start(
-                                                        connection,
-                                                        commit,
-                                                        &mut reply_rx,
-                                                    )
-                                                    .await
+                                                    last_dispatched_media_request =
+                                                        Some(envelope.request_id);
+                                                    pending_media_start =
+                                                        Some(PendingMediaStart::new(
+                                                            envelope.request_id,
+                                                            validated_stream_id,
+                                                            Some(key_binding),
+                                                            supported,
+                                                            commit,
+                                                            reply_rx,
+                                                        ));
+                                                    continue;
                                                 }
                                                 Err(mpsc::TrySendError::Full(_)) => {
                                                     Err("control.presentation.start_backpressure"
@@ -2681,7 +2891,7 @@ async fn run_established_session(
                                             fps: validated.profile.fps,
                                             bitrate_kbps: validated.profile.bitrate_kbps,
                                         };
-                                        let (reply_tx, mut reply_rx) = oneshot::channel();
+                                        let (reply_tx, reply_rx) = oneshot::channel();
                                         let commit = MediaStartCommit::pending();
                                         match media.start_tx.try_send(FocusedMediaStart {
                                             control_session_id: session.control_session_id,
@@ -2689,30 +2899,23 @@ async fn run_established_session(
                                             commit: commit.clone(),
                                             reply_tx,
                                         }) {
-                                            Ok(()) => match tokio::time::timeout(
-                                                Duration::from_secs(1),
-                                                &mut reply_rx,
-                                            )
-                                            .await
-                                            {
-                                                Ok(Ok(result)) => result,
-                                                Ok(Err(_)) => {
-                                                    Err("control.media.start_reply_dropped"
-                                                        .to_owned())
+                                            Ok(()) => {
+                                                if envelope.request_id != 0 {
+                                                    last_dispatched_media_request =
+                                                        Some(envelope.request_id);
                                                 }
-                                                Err(_) if commit.cancel() => {
-                                                    Err("control.media.start_timeout".to_owned())
-                                                }
-                                                Err(_) if commit.is_committed() => {
-                                                    reply_rx.await.unwrap_or_else(|_| {
-                                                        Err("control.media.start_reply_dropped"
-                                                            .to_owned())
-                                                    })
-                                                }
-                                                Err(_) => {
-                                                    Err("control.media.start_cancelled".to_owned())
-                                                }
-                                            },
+                                                pending_media_start = Some(PendingMediaStart::new(
+                                                    envelope.request_id,
+                                                    offer.stream_id,
+                                                    None,
+                                                    negotiated_interactive_transports(
+                                                        &session.negotiated.capabilities,
+                                                    ),
+                                                    commit,
+                                                    reply_rx,
+                                                ));
+                                                continue;
+                                            }
                                             Err(mpsc::TrySendError::Full(_)) => {
                                                 Err("control.media.start_backpressure".to_owned())
                                             }
@@ -2758,33 +2961,16 @@ async fn run_established_session(
                         },
                     }
                 };
-                // A peer-supplied feedback ID is never its own stream binding.
-                // Only the Service-accepted focused stream may influence adaptation.
-                if !presentation_offer && answer.accepted {
-                    focused_adaptation.bind_stream(offer.stream_id);
-                }
-                let Some(next_sequence) = outbound_sequence.checked_add(1) else {
-                    eprintln!("ClassMesh control session closed: control.sequence.exhausted");
-                    connection.close(0_u32.into(), b"control sequence exhausted");
-                    return;
-                };
-                outbound_sequence = next_sequence;
-                let response = ControlEnvelope {
-                    control_session_id: session.control_session_id,
-                    sequence: outbound_sequence,
-                    protocol_version: Some(WireProtocolVersion {
-                        major: u32::from(session.negotiated.version.major),
-                        minor: u32::from(session.negotiated.version.minor),
-                    }),
-                    request_id: envelope.request_id,
-                    payload: Some(control_envelope::Payload::StreamAnswer(answer)),
-                };
-                if let Err(error) = send.send(&response).await {
-                    eprintln!(
-                        "ClassMesh stream answer failed: {}",
-                        transport_diagnostic_code(&error)
-                    );
-                    connection.close(0_u32.into(), b"stream answer failed");
+                if !send_stream_answer(
+                    connection,
+                    &mut send,
+                    session,
+                    &mut outbound_sequence,
+                    envelope.request_id,
+                    answer,
+                )
+                .await
+                {
                     return;
                 }
             }
@@ -3103,6 +3289,14 @@ async fn run_established_session(
 
                 worker_key_lease.replace(installed_binding);
 
+                if retire_route(presentation_epoch) {
+                    return;
+                }
+                if !live_peer_authorized(live_authorization, peer, Permission::StartPresentation) {
+                    connection.close(0_u32.into(), b"presentation key authorization revoked");
+                    return;
+                }
+
                 let Some(next_sequence) = outbound_sequence.checked_add(1) else {
                     eprintln!("ClassMesh control session closed: control.sequence.exhausted");
                     connection.close(0_u32.into(), b"control sequence exhausted");
@@ -3202,6 +3396,12 @@ async fn run_established_session(
                 };
 
                 if status.state == WirePresentationState::Stopped as i32 {
+                    if pending_media_start
+                        .as_ref()
+                        .is_some_and(|pending| pending.key_binding.is_some())
+                    {
+                        pending_media_start = None;
+                    }
                     presentation_epoch = None;
                     installed_presentation_key = None;
                     worker_key_lease.clear_now();
@@ -5026,23 +5226,39 @@ mod tests {
         );
     }
 
+    fn pending_presentation_fixture(
+        commit: MediaStartCommit,
+        reply_rx: oneshot::Receiver<Result<(), String>>,
+    ) -> PendingMediaStart {
+        PendingMediaStart::new(
+            1,
+            7,
+            Some(PresentationKeyInstallBinding {
+                control_session_id: 10,
+                request_id: 3,
+                presentation_id: 42,
+                stream_id: 7,
+                epoch: 1,
+            }),
+            vec![],
+            commit,
+            reply_rx,
+        )
+    }
+
     #[test]
     fn presentation_start_uncommitted_timeout_cancels_late_worker_commit() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("test Tokio runtime");
-        runtime.block_on(async {
-            let commit = MediaStartCommit::pending();
-            let (reply_tx, mut reply_rx) = oneshot::channel();
-            let result = await_presentation_start(commit.clone(), &mut reply_rx).await;
-            assert_eq!(result, Err("control.presentation.start_timeout".to_owned()));
-            assert!(
-                !commit.try_commit(),
-                "late worker must not commit a timed-out start"
-            );
-            drop(reply_tx);
-        });
+        let commit = MediaStartCommit::pending();
+        let (_reply_tx, reply_rx) = oneshot::channel();
+        let mut pending = pending_presentation_fixture(commit.clone(), reply_rx);
+        assert!(
+            matches!(pending.settle(DispatchReply::TimedOut), MediaStartReply::Known(Err(code))
+            if code == "control.presentation.start_timeout")
+        );
+        assert!(
+            !commit.try_commit(),
+            "late Worker must not commit a timed-out start"
+        );
     }
 
     #[test]
@@ -5050,27 +5266,21 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
-            .expect("test Tokio runtime");
+            .unwrap();
         runtime.block_on(async {
             let commit = MediaStartCommit::pending();
-            let (reply_tx, mut reply_rx) = oneshot::channel();
+            let (reply_tx, reply_rx) = oneshot::channel();
             assert!(commit.try_commit());
-            let mut result = std::pin::pin!(await_presentation_start(commit, &mut reply_rx));
-            std::future::poll_fn(|cx| {
-                assert!(result.as_mut().poll(cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-
-            // Keep the reply pending while the deadline passes.
-            tokio::select! {
-                biased;
-                outcome = &mut result => panic!("committed start resolved before reply: {outcome:?}"),
-                () = tokio::time::sleep(PRESENTATION_START_TIMEOUT) => {}
-            }
-
-            reply_tx.send(Ok(())).expect("reply receiver must remain alive");
-            assert_eq!(result.await, Ok(()));
+            let mut pending = Some(pending_presentation_fixture(commit, reply_rx));
+            let reply = wait_media_start(&mut pending).await;
+            assert!(matches!(reply, DispatchReply::TimedOut));
+            let pending = pending.as_mut().unwrap();
+            assert!(matches!(pending.settle(reply), MediaStartReply::Waiting));
+            assert_eq!(pending.deadline, pending.completion_deadline);
+            reply_tx
+                .send(Ok(()))
+                .expect("reply receiver must remain alive");
+            assert_eq!((&mut pending.reply_rx).await.unwrap(), Ok(()));
         });
     }
 
