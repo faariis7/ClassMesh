@@ -179,10 +179,10 @@ mod windows_service_app {
         FileTransferDispatchOutcome, FileTransferDispatchPayload, FileTransferOutboundPayload,
         FileTransferPullOwner, FocusedMediaDispatchChannels, FocusedMediaFeedback,
         FocusedMediaReconfigure, FocusedMediaStart, InputAvailability, InputDispatchChannels,
-        MediaStartCommit, PresentationDispatchChannels, PresentationFeedbackBus,
-        PresentationKeyInstallDispatch, PresentationMulticastStartDispatch,
-        PresentationUnicastStartDispatch, SystemActionDispatch, SystemActionDispatchChannels,
-        SystemActionDispatchOutcome, TeacherInteractionDispatch,
+        MediaStartCommit, PRESENTATION_WORKER_TERMINAL_TIMEOUT, PresentationDispatchChannels,
+        PresentationFeedbackBus, PresentationKeyInstallDispatch,
+        PresentationMulticastStartDispatch, PresentationUnicastStartDispatch, SystemActionDispatch,
+        SystemActionDispatchChannels, SystemActionDispatchOutcome, TeacherInteractionDispatch,
         TeacherInteractionDispatchChannels, TeacherInteractionDispatchOutcome,
         WorkerCapabilityState,
     };
@@ -348,10 +348,6 @@ mod windows_service_app {
                 && result.epoch == self.binding.epoch
         }
     }
-
-    // The normal dispatch timeout covers queueing. Once committed, the Worker
-    // must reach a terminal result or have its authenticated binding retired.
-    const PRESENTATION_WORKER_TERMINAL_TIMEOUT: Duration = Duration::from_secs(15);
 
     fn presentation_start_failure(worker_current: bool, elapsed: Duration) -> Option<&'static str> {
         if !worker_current {
@@ -3055,6 +3051,10 @@ mod windows_service_app {
                     );
                     continue;
                 }
+                if pending.committed.reply_tx.is_closed() {
+                    // Keep the slot until exact key clearing or the watchdog fences it.
+                    continue;
+                }
                 let Some(peer) = workers
                     .current_authenticated_receiver_worker()
                     .filter(|worker| *worker == pending.committed.worker)
@@ -3069,6 +3069,11 @@ mod windows_service_app {
                     .expect("pending multicast start presence checked");
                 match result.status {
                     WorkerPresentationMulticastStartStatus::Started => {
+                        if pending.committed.reply_tx.send(Ok(())).is_err() {
+                            workers.fence_presentation_worker(peer);
+                            receiver_telemetry_runtime.worker_changed();
+                            continue;
+                        }
                         match receiver_telemetry_runtime.activate_correlated_start(
                             multicast_start_identity(pending.start, peer, pending.key_binding),
                             peer,
@@ -3088,7 +3093,6 @@ mod windows_service_app {
                                 "ClassMesh Phase10 multicast receiver admission stayed disabled: {error:?}"
                             ),
                         }
-                        pending.committed.reply(Ok(()));
                     }
                     WorkerPresentationMulticastStartStatus::Rejected => {
                         pending
@@ -3111,6 +3115,10 @@ mod windows_service_app {
                     );
                     continue;
                 }
+                if pending.committed.reply_tx.is_closed() {
+                    // Keep the slot until exact key clearing or the watchdog fences it.
+                    continue;
+                }
                 let Some(peer) = workers
                     .current_authenticated_receiver_worker()
                     .filter(|worker| *worker == pending.committed.worker)
@@ -3125,6 +3133,11 @@ mod windows_service_app {
                     .expect("pending unicast start presence checked");
                 match result.status {
                     WorkerPresentationUnicastStartStatus::Started => {
+                        if pending.committed.reply_tx.send(Ok(())).is_err() {
+                            workers.fence_presentation_worker(peer);
+                            receiver_telemetry_runtime.worker_changed();
+                            continue;
+                        }
                         match receiver_telemetry_runtime.activate_correlated_start(
                             unicast_start_identity(pending.start, peer, pending.key_binding),
                             peer,
@@ -3144,7 +3157,6 @@ mod windows_service_app {
                                 "ClassMesh Phase10 unicast receiver admission stayed disabled: {error:?}"
                             ),
                         }
-                        pending.committed.reply(Ok(()));
                     }
                     WorkerPresentationUnicastStartStatus::Rejected => {
                         pending
@@ -3330,6 +3342,9 @@ mod windows_service_app {
             }
 
             while let Ok(dispatch) = media_start_rx.try_recv() {
+                if dispatch.reply_tx.is_closed() {
+                    continue;
+                }
                 if dispatch.control_session_id <= focused_media_session_floor {
                     let _ = dispatch
                         .reply_tx
