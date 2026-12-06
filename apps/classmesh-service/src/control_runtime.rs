@@ -224,6 +224,16 @@ fn settle_dispatch_reply<T>(
     }
 }
 
+async fn receive_oneshot_dispatch_reply<T>(
+    timeout: Duration,
+    reply_rx: &mut oneshot::Receiver<T>,
+) -> DispatchReply<T> {
+    receive_dispatch_reply(tokio::time::Instant::now() + timeout, async {
+        reply_rx.await.ok()
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SystemActionDispatchOutcome {
     Accepted,
@@ -291,18 +301,16 @@ pub(crate) struct ClipboardReadDispatchChannels {
 }
 
 async fn await_clipboard_read_dispatch(
-    commit: SystemActionCommit,
+    commit: &SystemActionCommit,
     rx: &mut oneshot::Receiver<ClipboardReadDispatchOutcome>,
-) -> ClipboardReadDispatchOutcome {
-    match tokio::time::timeout(CLIPBOARD_READ_REPLY_TIMEOUT, &mut *rx).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(_)) => ClipboardReadDispatchOutcome::ReplyDropped,
-        Err(_) if commit.cancel() => ClipboardReadDispatchOutcome::TimedOut,
-        Err(_) if commit.is_committed() => rx
-            .await
-            .unwrap_or(ClipboardReadDispatchOutcome::ReplyDropped),
-        Err(_) => ClipboardReadDispatchOutcome::Cancelled,
-    }
+) -> Result<ClipboardReadDispatchOutcome, CommittedReplyUnknown> {
+    settle_dispatch_reply(
+        commit,
+        receive_oneshot_dispatch_reply(CLIPBOARD_READ_REPLY_TIMEOUT, rx).await,
+        ClipboardReadDispatchOutcome::ReplyDropped,
+        ClipboardReadDispatchOutcome::TimedOut,
+        ClipboardReadDispatchOutcome::Cancelled,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -499,18 +507,16 @@ fn validate_file_transfer_response_payload(payload: &control_envelope::Payload) 
 }
 
 async fn await_file_transfer_dispatch(
-    commit: SystemActionCommit,
+    commit: &SystemActionCommit,
     reply_rx: &mut oneshot::Receiver<FileTransferDispatchOutcome>,
-) -> FileTransferDispatchOutcome {
-    match tokio::time::timeout(FILE_TRANSFER_REPLY_TIMEOUT, &mut *reply_rx).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(_)) => FileTransferDispatchOutcome::ReplyDropped,
-        Err(_) if commit.cancel() => FileTransferDispatchOutcome::TimedOut,
-        Err(_) if commit.is_committed() => reply_rx
-            .await
-            .unwrap_or(FileTransferDispatchOutcome::ReplyDropped),
-        Err(_) => FileTransferDispatchOutcome::Cancelled,
-    }
+) -> Result<FileTransferDispatchOutcome, CommittedReplyUnknown> {
+    settle_dispatch_reply(
+        commit,
+        receive_oneshot_dispatch_reply(FILE_TRANSFER_REPLY_TIMEOUT, reply_rx).await,
+        FileTransferDispatchOutcome::ReplyDropped,
+        FileTransferDispatchOutcome::TimedOut,
+        FileTransferDispatchOutcome::Cancelled,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -709,18 +715,16 @@ fn build_system_action_response(
 }
 
 async fn await_system_action_dispatch(
-    commit: SystemActionCommit,
+    commit: &SystemActionCommit,
     reply_rx: &mut oneshot::Receiver<SystemActionDispatchOutcome>,
-) -> SystemActionDispatchOutcome {
-    match tokio::time::timeout(SYSTEM_ACTION_REPLY_TIMEOUT, &mut *reply_rx).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(_)) => SystemActionDispatchOutcome::ReplyDropped,
-        Err(_) if commit.cancel() => SystemActionDispatchOutcome::TimedOut,
-        Err(_) if commit.is_committed() => reply_rx
-            .await
-            .unwrap_or(SystemActionDispatchOutcome::ReplyDropped),
-        Err(_) => SystemActionDispatchOutcome::Cancelled,
-    }
+) -> Result<SystemActionDispatchOutcome, CommittedReplyUnknown> {
+    settle_dispatch_reply(
+        commit,
+        receive_oneshot_dispatch_reply(SYSTEM_ACTION_REPLY_TIMEOUT, reply_rx).await,
+        SystemActionDispatchOutcome::ReplyDropped,
+        SystemActionDispatchOutcome::TimedOut,
+        SystemActionDispatchOutcome::Cancelled,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -3264,7 +3268,20 @@ async fn run_established_session(
                     reply_tx,
                 };
                 let outcome = match system_actions.tx.try_send(dispatch) {
-                    Ok(()) => await_system_action_dispatch(commit, &mut reply_rx).await,
+                    Ok(()) => {
+                        let result = tokio::select! {
+                            result = await_system_action_dispatch(&commit, &mut reply_rx) => result,
+                            _ = connection.closed() => {
+                                commit.cancel();
+                                return;
+                            }
+                        };
+                        let Ok(outcome) = result else {
+                            connection.close(0_u32.into(), b"System action result unknown");
+                            return;
+                        };
+                        outcome
+                    }
                     Err(mpsc::TrySendError::Full(_)) => SystemActionDispatchOutcome::Backpressure,
                     Err(mpsc::TrySendError::Disconnected(_)) => {
                         SystemActionDispatchOutcome::ServiceUnavailable
@@ -3536,7 +3553,20 @@ async fn run_established_session(
                     reply_tx,
                 };
                 let outcome = match file_transfers.tx.try_send(dispatch) {
-                    Ok(()) => await_file_transfer_dispatch(commit, &mut reply_rx).await,
+                    Ok(()) => {
+                        let result = tokio::select! {
+                            result = await_file_transfer_dispatch(&commit, &mut reply_rx) => result,
+                            _ = connection.closed() => {
+                                commit.cancel();
+                                return;
+                            }
+                        };
+                        let Ok(outcome) = result else {
+                            connection.close(0_u32.into(), b"File transfer result unknown");
+                            return;
+                        };
+                        outcome
+                    }
                     Err(mpsc::TrySendError::Full(_)) => FileTransferDispatchOutcome::Backpressure,
                     Err(mpsc::TrySendError::Disconnected(_)) => {
                         FileTransferDispatchOutcome::ServiceUnavailable
@@ -3627,7 +3657,20 @@ async fn run_established_session(
                     reply_tx,
                 };
                 let outcome = match clipboard_reads.tx.try_send(dispatch) {
-                    Ok(()) => await_clipboard_read_dispatch(commit, &mut reply_rx).await,
+                    Ok(()) => {
+                        let result = tokio::select! {
+                            result = await_clipboard_read_dispatch(&commit, &mut reply_rx) => result,
+                            _ = connection.closed() => {
+                                commit.cancel();
+                                return;
+                            }
+                        };
+                        let Ok(outcome) = result else {
+                            connection.close(0_u32.into(), b"Clipboard result unknown");
+                            return;
+                        };
+                        outcome
+                    }
                     Err(mpsc::TrySendError::Full(_)) => ClipboardReadDispatchOutcome::Backpressure,
                     Err(mpsc::TrySendError::Disconnected(_)) => {
                         ClipboardReadDispatchOutcome::ServiceUnavailable
@@ -4074,6 +4117,9 @@ mod tests {
                 assert!(commit.try_commit());
                 commit
             };
+            let system_commit = committed();
+            let clipboard_commit = committed();
+            let file_commit = committed();
             let (system_tx, mut system_rx) = oneshot::channel();
             let (clipboard_tx, mut clipboard_rx) = oneshot::channel();
             let (file_tx, mut file_rx) = oneshot::channel();
@@ -4081,15 +4127,15 @@ mod tests {
             let (system, clipboard, file) = tokio::join!(
                 tokio::time::timeout(
                     SYSTEM_ACTION_REPLY_TIMEOUT + guard,
-                    await_system_action_dispatch(committed(), &mut system_rx),
+                    await_system_action_dispatch(&system_commit, &mut system_rx),
                 ),
                 tokio::time::timeout(
                     CLIPBOARD_READ_REPLY_TIMEOUT + guard,
-                    await_clipboard_read_dispatch(committed(), &mut clipboard_rx),
+                    await_clipboard_read_dispatch(&clipboard_commit, &mut clipboard_rx),
                 ),
                 tokio::time::timeout(
                     FILE_TRANSFER_REPLY_TIMEOUT + guard,
-                    await_file_transfer_dispatch(committed(), &mut file_rx),
+                    await_file_transfer_dispatch(&file_commit, &mut file_rx),
                 ),
             );
             drop((system_tx, clipboard_tx, file_tx));
@@ -4097,6 +4143,47 @@ mod tests {
                 [system.is_ok(), clipboard.is_ok(), file.is_ok()],
                 [true; 3],
                 "System Actions, Clipboard and File Transfer must stop waiting without a reply",
+            );
+            assert_eq!(system.unwrap(), Err(CommittedReplyUnknown));
+            assert_eq!(clipboard.unwrap(), Err(CommittedReplyUnknown));
+            assert_eq!(file.unwrap(), Err(CommittedReplyUnknown));
+            assert!(system_commit.is_committed());
+            assert!(clipboard_commit.is_committed());
+            assert!(file_commit.is_committed());
+        });
+    }
+
+    #[test]
+    fn administrative_reply_distinguishes_dropped_cancelled_and_confirmed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let pending = SystemActionCommit::pending();
+            let (tx, mut rx) = oneshot::channel();
+            drop(tx);
+            assert_eq!(
+                await_system_action_dispatch(&pending, &mut rx).await,
+                Ok(SystemActionDispatchOutcome::ReplyDropped),
+            );
+            assert!(!pending.try_commit());
+
+            let committed = SystemActionCommit::pending();
+            assert!(committed.try_commit());
+            let (tx, mut rx) = oneshot::channel();
+            drop(tx);
+            assert_eq!(
+                await_system_action_dispatch(&committed, &mut rx).await,
+                Err(CommittedReplyUnknown),
+            );
+            assert!(committed.is_committed());
+
+            let (tx, mut rx) = oneshot::channel();
+            tx.send(SystemActionDispatchOutcome::Accepted).unwrap();
+            assert_eq!(
+                await_system_action_dispatch(&committed, &mut rx).await,
+                Ok(SystemActionDispatchOutcome::Accepted),
             );
         });
     }
