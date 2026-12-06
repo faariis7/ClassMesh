@@ -24,7 +24,22 @@ enum PolicyChange {
     PermissionRemoved,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum MissingReply {
+    Silent,
+    Dropped,
+}
+
 fn run_case(kind: TeacherInteractionKind, change: PolicyChange, accepted_first: bool) {
+    run_interaction(kind, change, accepted_first, None);
+}
+
+fn run_interaction(
+    kind: TeacherInteractionKind,
+    change: PolicyChange,
+    accepted_first: bool,
+    missing_reply: Option<MissingReply>,
+) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -178,6 +193,38 @@ fn run_case(kind: TeacherInteractionKind, change: PolicyChange, accepted_first: 
                 }).await.unwrap();
                 assert_eq!(dispatch.request_id, 91);
                 assert!(dispatch.commit.try_commit());
+                if let Some(missing_reply) = missing_reply {
+                    let held_reply = match missing_reply {
+                        MissingReply::Silent => Some(dispatch.reply_tx),
+                        MissingReply::Dropped => {
+                            drop(dispatch.reply_tx);
+                            None
+                        }
+                    };
+                    let closed = tokio::time::timeout(
+                        TEACHER_INTERACTION_REPLY_TIMEOUT + Duration::from_secs(2),
+                        client_conn.closed(),
+                    )
+                    .await
+                    .expect("a committed interaction without a Worker result must retire its route");
+                    assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(close)
+                        if close.reason.as_ref() == b"Teacher interaction result unknown"));
+                    assert!(channel.receive().await.is_err(), "an unknown result must not be an ACK");
+                    if let Some(reply) = held_reply {
+                        reply.closed().await;
+                        assert!(reply.try_send(TeacherInteractionDispatchOutcome::Result(
+                            TeacherInteractionResult {
+                                kind: kind as i32,
+                                state: TeacherInteractionState::Completed as i32,
+                                diagnostic: String::new(),
+                            },
+                        )).is_err(), "the retired correlation must reject late results");
+                    }
+                    assert!(dispatch.commit.is_committed());
+                    assert!(!dispatch.commit.try_commit(), "the expired route must not reopen the commit");
+                    assert!(matches!(dispatch_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                    return;
+                }
                 if accepted_first {
                     dispatch.reply_tx.send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
                         kind: kind as i32, state: TeacherInteractionState::Accepted as i32, diagnostic: String::new(),
@@ -257,5 +304,25 @@ fn immediate_interaction_result_rechecks_after_worker_wait() {
         TeacherInteractionKind::OpenTarget,
         PolicyChange::PermissionRemoved,
         false,
+    );
+}
+
+#[test]
+fn silent_committed_interaction_retires_actual_service_route() {
+    run_interaction(
+        TeacherInteractionKind::Message,
+        PolicyChange::Unchanged,
+        false,
+        Some(MissingReply::Silent),
+    );
+}
+
+#[test]
+fn dropped_committed_interaction_retires_actual_service_route() {
+    run_interaction(
+        TeacherInteractionKind::Message,
+        PolicyChange::Unchanged,
+        false,
+        Some(MissingReply::Dropped),
     );
 }
