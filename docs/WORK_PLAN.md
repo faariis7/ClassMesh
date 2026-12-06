@@ -11,6 +11,21 @@ Draft #781 tracks the consolidated candidate. The native Windows installer job c
 
 The [advanced qualification](WINDOWS_ADVANCED_QUALIFICATION.md) adds loopback scale and pressure measurements, read-only deployment evidence, explicit Stable payload checks and disposable installer failure scenarios.
 
+### Windows lab coverage
+
+Use the operator-managed Azure Windows 11 Pro 25H2 x64 evaluation VM alongside
+VM1. The recorded Azure configuration is 2 vCPUs, 16 GiB RAM and a 127 GiB OS
+disk. Its original helper baseline passed 29 MVP bundle and 30 diagnostic
+fixture tests. The latest independent preflight timed out, so confirm private
+guest access before assigning a run.
+
+The Azure sequence covers clean-state inventory, native x64 toolchains, agent
+restart, exact Preview integrity, UI and installer tests, then authorized
+Service, Worker, IPC and native Commercial fixtures. Keep the operator's
+restricted access, daily automatic shutdown and trial budget in place.
+Retain VM1 evidence and reserve physical GPU and two-PC network acceptance for
+the corresponding hardware lab. [Azure qualification procedure](WINDOWS_AZURE_EVALUATION.md)
+
 ## Windows M5 installer and release qualification
 
 The isolated M5 candidate is stacked on Draft [#779](https://github.com/faariis7/ClassMesh/pull/779). It builds distinct native x64 Teacher and Student Preview packages from the same-run MVP receipts. The role-specific MSI stages files through Windows Installer and keeps the protected Student activation procedure separate. See the [M5 administrator and qualification guide](WINDOWS_M5_INSTALLER.md).
