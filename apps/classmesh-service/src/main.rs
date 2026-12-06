@@ -3069,6 +3069,11 @@ mod windows_service_app {
                     .expect("pending multicast start presence checked");
                 match result.status {
                     WorkerPresentationMulticastStartStatus::Started => {
+                        if pending.committed.reply_tx.send(Ok(())).is_err() {
+                            workers.fence_presentation_worker(peer);
+                            receiver_telemetry_runtime.worker_changed();
+                            continue;
+                        }
                         match receiver_telemetry_runtime.activate_correlated_start(
                             multicast_start_identity(pending.start, peer, pending.key_binding),
                             peer,
@@ -3088,7 +3093,6 @@ mod windows_service_app {
                                 "ClassMesh Phase10 multicast receiver admission stayed disabled: {error:?}"
                             ),
                         }
-                        pending.committed.reply(Ok(()));
                     }
                     WorkerPresentationMulticastStartStatus::Rejected => {
                         pending
@@ -3129,6 +3133,11 @@ mod windows_service_app {
                     .expect("pending unicast start presence checked");
                 match result.status {
                     WorkerPresentationUnicastStartStatus::Started => {
+                        if pending.committed.reply_tx.send(Ok(())).is_err() {
+                            workers.fence_presentation_worker(peer);
+                            receiver_telemetry_runtime.worker_changed();
+                            continue;
+                        }
                         match receiver_telemetry_runtime.activate_correlated_start(
                             unicast_start_identity(pending.start, peer, pending.key_binding),
                             peer,
@@ -3148,7 +3157,6 @@ mod windows_service_app {
                                 "ClassMesh Phase10 unicast receiver admission stayed disabled: {error:?}"
                             ),
                         }
-                        pending.committed.reply(Ok(()));
                     }
                     WorkerPresentationUnicastStartStatus::Rejected => {
                         pending

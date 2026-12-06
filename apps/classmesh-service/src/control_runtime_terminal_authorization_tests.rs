@@ -594,6 +594,7 @@ enum MediaReplyCase {
     WorkerReplaced,
     Stopped,
     KeyRevoked,
+    KeyDisconnected,
 }
 
 fn run_media_fixture(kind: MediaOfferKind, reply_case: MediaReplyCase) {
@@ -703,6 +704,11 @@ fn run_media_fixture(kind: MediaOfferKind, reply_case: MediaReplyCase) {
                     return;
                 }
                 key.reply_tx.send(Ok(key.install.binding())).unwrap();
+                if matches!(reply_case, MediaReplyCase::KeyDisconnected) {
+                    server_conn.close(0_u32.into(), b"fixture closed with key ACK queued");
+                    assert!(channel.receive().await.is_err());
+                    return;
+                }
                 assert!(matches!(channel.receive().await.unwrap().payload, Some(Payload::PresentationKeyAck(_))));
                 sequence += 1;
             }
@@ -794,7 +800,8 @@ fn run_media_fixture(kind: MediaOfferKind, reply_case: MediaReplyCase) {
                     assert!(channel.receive().await.is_err());
                     assert!(reply.send(Ok(())).is_err(), "the stale Worker result must be dropped");
                 }
-                MediaReplyCase::KeyRevoked => unreachable!("key case ends before the media offer"),
+                MediaReplyCase::KeyRevoked | MediaReplyCase::KeyDisconnected =>
+                    unreachable!("key case ends before the media offer"),
                 MediaReplyCase::Stopped => {
                     fixture_send(&mut channel, &session, sequence + 1, Payload::PresentationStop(PresentationStop {
                         presentation_id: 42,
@@ -917,5 +924,13 @@ fn presentation_key_ack_rechecks_permission_after_worker_install() {
     run_media_fixture(
         MediaOfferKind::PresentationUnicast,
         MediaReplyCase::KeyRevoked,
+    );
+}
+
+#[test]
+fn confirmed_key_is_cleared_when_route_closes_before_ack_delivery() {
+    run_media_fixture(
+        MediaOfferKind::PresentationUnicast,
+        MediaReplyCase::KeyDisconnected,
     );
 }

@@ -3237,19 +3237,20 @@ async fn run_established_session(
                 }
 
                 let key_result = tokio::select! {
-                    _ = connection.closed() => return,
-                    result = tokio::time::timeout(PRESENTATION_KEY_INSTALL_TIMEOUT, &mut reply_rx) => result,
+                    biased;
+                    _ = connection.closed() => None,
+                    result = tokio::time::timeout(PRESENTATION_KEY_INSTALL_TIMEOUT, &mut reply_rx) => result.ok(),
                 };
                 let installed_binding = match key_result {
-                    Ok(Ok(Ok(binding))) if binding == expected_binding => binding,
-                    Ok(Ok(Ok(_))) => {
+                    Some(Ok(Ok(binding))) if binding == expected_binding => binding,
+                    Some(Ok(Ok(_))) => {
                         eprintln!(
                             "ClassMesh presentation key rejected: control.presentation.worker_binding_mismatch"
                         );
                         connection.close(0_u32.into(), b"presentation key worker mismatch");
                         return;
                     }
-                    Ok(Ok(Err(code))) => {
+                    Some(Ok(Err(code))) => {
                         if retire_route(presentation_epoch) {
                             return;
                         }
@@ -3257,18 +3258,29 @@ async fn run_established_session(
                         connection.close(0_u32.into(), b"presentation key worker rejected");
                         return;
                     }
-                    Ok(Err(_)) => {
+                    Some(Err(_)) => {
                         eprintln!(
                             "ClassMesh presentation key rejected: control.presentation.worker_reply_dropped"
                         );
                         connection.close(0_u32.into(), b"presentation key worker reply dropped");
                         return;
                     }
-                    Err(_) => {
-                        eprintln!(
-                            "ClassMesh presentation key rejected: control.presentation.worker_timeout"
-                        );
-                        connection.close(0_u32.into(), b"presentation key worker timeout");
+                    None => {
+                        // A reply delivered just before teardown still owns a Worker
+                        // key. Close admission first, then recover any exact buffered
+                        // binding so the session lease clears it on exit.
+                        reply_rx.close();
+                        if let Ok(Ok(binding)) = reply_rx.try_recv()
+                            && binding == expected_binding
+                        {
+                            worker_key_lease.replace(binding);
+                        }
+                        if connection.close_reason().is_none() {
+                            eprintln!(
+                                "ClassMesh presentation key rejected: control.presentation.worker_timeout"
+                            );
+                            connection.close(0_u32.into(), b"presentation key worker timeout");
+                        }
                         return;
                     }
                 };
