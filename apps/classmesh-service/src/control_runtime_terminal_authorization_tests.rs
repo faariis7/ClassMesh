@@ -29,6 +29,7 @@ enum PolicyChange {
 enum MissingReply {
     Silent,
     Dropped,
+    DroppedAfterAccepted,
     DisconnectedBeforeCommit,
 }
 
@@ -99,7 +100,7 @@ fn run_interaction(
         .build()
         .unwrap();
     rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::time::timeout(TEACHER_INTERACTION_COMPLETION_WAIT + Duration::from_secs(12), async {
             let service_cert = generate_simple_self_signed(vec!["classmesh.local".to_owned()]).unwrap();
             let teacher_cert = generate_simple_self_signed(vec!["teacher.classmesh".to_owned()]).unwrap();
             let teacher_der = CertificateDer::from(teacher_cert.cert);
@@ -262,6 +263,19 @@ fn run_interaction(
                     return;
                 }
                 assert!(dispatch.commit.try_commit());
+                if accepted_first {
+                    dispatch.reply_tx.send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
+                        kind: kind as i32, state: TeacherInteractionState::Accepted as i32, diagnostic: String::new(),
+                    })).await.unwrap();
+                    let accepted = channel.receive().await.unwrap();
+                    assert_eq!(accepted.request_id, 91);
+                    assert!(matches!(accepted.payload, Some(control_envelope::Payload::TeacherInteractionResult(r))
+                        if r.state == TeacherInteractionState::Accepted as i32 && r.kind == kind as i32));
+                    dispatch.reply_tx.send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
+                        kind: kind as i32, state: TeacherInteractionState::Accepted as i32, diagnostic: String::new(),
+                    })).await.unwrap();
+                    assert_heartbeat_ack(&mut channel, &session, 3).await;
+                }
                 if let Some(missing_reply) = missing_reply {
                     let mut concurrent_session = None;
                     let held_reply = match missing_reply {
@@ -276,20 +290,41 @@ fn run_interaction(
                             concurrent_session = Some((connection, channel, session));
                             Some(dispatch.reply_tx)
                         }
-                        MissingReply::Dropped => {
+                        MissingReply::Dropped | MissingReply::DroppedAfterAccepted => {
                             drop(dispatch.reply_tx);
                             None
                         }
                         MissingReply::DisconnectedBeforeCommit => unreachable!(),
                     };
+                    let mut sequence = 4;
+                    let mut concurrent_sequence = 3;
                     let closed = tokio::time::timeout(
-                        TEACHER_INTERACTION_REPLY_TIMEOUT + Duration::from_secs(2),
-                        client_conn.closed(),
+                        TEACHER_INTERACTION_COMPLETION_WAIT + Duration::from_secs(2),
+                        async {
+                            if held_reply.is_none() {
+                                return client_conn.closed().await;
+                            }
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    closed = client_conn.closed() => break closed,
+                                    _ = tokio::time::sleep(classmesh_control::DEFAULT_HEARTBEAT_INTERVAL) => {
+                                        assert_heartbeat_ack(&mut channel, &session, sequence).await;
+                                        sequence += 1;
+                                        if let Some((_, channel, session)) = &mut concurrent_session {
+                                            assert_heartbeat_ack(channel, session, concurrent_sequence).await;
+                                            concurrent_sequence += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        },
                     )
                     .await
                     .expect("a committed interaction without a Worker result must retire its route");
                     assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(close)
-                        if close.reason.as_ref() == b"Teacher interaction result unknown"));
+                        if close.error_code == SERVICE_RECONNECT_CODE.into()
+                            && close.reason.as_ref() == b"Teacher interaction result unknown"));
                     assert!(channel.receive().await.is_err(), "an unknown result must not be an ACK");
                     if let Some(reply) = held_reply {
                         reply.closed().await;
@@ -305,7 +340,7 @@ fn run_interaction(
                     assert!(!dispatch.commit.try_commit(), "the expired route must not reopen the commit");
                     assert!(matches!(dispatch_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
                     if let Some((connection, mut channel, session)) = concurrent_session {
-                        assert_heartbeat_ack(&mut channel, &session, 3).await;
+                        assert_heartbeat_ack(&mut channel, &session, concurrent_sequence).await;
                         connection.close(0_u32.into(), b"concurrent fixture finished");
 
                         let (reconnected, server_side) = tokio::try_join!(
@@ -327,19 +362,7 @@ fn run_interaction(
                     }
                     return;
                 }
-                if accepted_first {
-                    dispatch.reply_tx.send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
-                        kind: kind as i32, state: TeacherInteractionState::Accepted as i32, diagnostic: String::new(),
-                    })).await.unwrap();
-                    let accepted = channel.receive().await.unwrap();
-                    assert_eq!(accepted.request_id, 91);
-                    assert!(matches!(accepted.payload, Some(control_envelope::Payload::TeacherInteractionResult(r))
-                        if r.state == TeacherInteractionState::Accepted as i32 && r.kind == kind as i32));
-                    dispatch.reply_tx.send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
-                        kind: kind as i32, state: TeacherInteractionState::Accepted as i32, diagnostic: String::new(),
-                    })).await.unwrap();
-                    assert_heartbeat_ack(&mut channel, &session, 3).await;
-                } else if matches!(change, PolicyChange::Unchanged) {
+                if !accepted_first && matches!(change, PolicyChange::Unchanged) {
                     dispatch.reply_tx.send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
                         kind: TeacherInteractionKind::OpenTarget as i32,
                         state: TeacherInteractionState::Completed as i32,
@@ -347,6 +370,8 @@ fn run_interaction(
                     })).await.unwrap();
                     // Withhold the matching reply until the control route handles a new frame.
                     assert_heartbeat_ack(&mut channel, &session, 3).await;
+                    tokio::time::sleep(TEACHER_INTERACTION_REPLY_TIMEOUT + Duration::from_millis(20)).await;
+                    assert_heartbeat_ack(&mut channel, &session, 4).await;
                 }
                 let mut changed = teacher;
                 match change {
@@ -448,5 +473,15 @@ fn disconnected_interaction_cancels_uncommitted_work() {
         PolicyChange::Unchanged,
         false,
         Some(MissingReply::DisconnectedBeforeCommit),
+    );
+}
+
+#[test]
+fn lost_terminal_reply_after_accepted_retires_the_route() {
+    run_interaction(
+        TeacherInteractionKind::Message,
+        PolicyChange::Unchanged,
+        true,
+        Some(MissingReply::DroppedAfterAccepted),
     );
 }
