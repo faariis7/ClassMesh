@@ -522,21 +522,30 @@ fn teacher_interaction_failure(
     }
 }
 
+/// The caller must retire the control route without asserting whether the
+/// committed operation ran. Dropping the receiver also retires its routing.
+#[derive(Debug, PartialEq, Eq)]
+struct TeacherInteractionOutcomeUnknown;
+
 async fn await_teacher_interaction_dispatch(
     commit: SystemActionCommit,
     reply_rx: &mut tokio_mpsc::Receiver<TeacherInteractionDispatchOutcome>,
-) -> TeacherInteractionDispatchOutcome {
-    match tokio::time::timeout(TEACHER_INTERACTION_REPLY_TIMEOUT, reply_rx.recv()).await {
-        Ok(Some(outcome)) => outcome,
-        Ok(None) => TeacherInteractionDispatchOutcome::ReplyDropped,
-        Err(_) if commit.cancel() => TeacherInteractionDispatchOutcome::TimedOut,
-        // Preserve the pre-existing fail-closed behavior for an already
-        // committed command: an ambiguous timeout is not a definitive failure.
-        Err(_) if commit.is_committed() => reply_rx
-            .recv()
-            .await
-            .unwrap_or(TeacherInteractionDispatchOutcome::ReplyDropped),
-        Err(_) => TeacherInteractionDispatchOutcome::Cancelled,
+    reply_deadline: tokio::time::Instant,
+) -> Result<TeacherInteractionDispatchOutcome, TeacherInteractionOutcomeUnknown> {
+    let initial_deadline =
+        (tokio::time::Instant::now() + TEACHER_INTERACTION_REPLY_TIMEOUT).min(reply_deadline);
+    match tokio::time::timeout_at(initial_deadline, reply_rx.recv()).await {
+        Ok(Some(outcome)) => Ok(outcome),
+        Ok(None) if commit.is_committed() => Err(TeacherInteractionOutcomeUnknown),
+        Ok(None) => Ok(TeacherInteractionDispatchOutcome::ReplyDropped),
+        Err(_) if commit.cancel() => Ok(TeacherInteractionDispatchOutcome::TimedOut),
+        Err(_) if commit.is_committed() => {
+            match tokio::time::timeout_at(reply_deadline, reply_rx.recv()).await {
+                Ok(Some(outcome)) => Ok(outcome),
+                Ok(None) | Err(_) => Err(TeacherInteractionOutcomeUnknown),
+            }
+        }
+        Err(_) => Ok(TeacherInteractionDispatchOutcome::Cancelled),
     }
 }
 
@@ -3298,6 +3307,8 @@ async fn run_established_session(
                 }
                 let request_id = envelope.request_id;
                 let commit = SystemActionCommit::pending();
+                let reply_deadline =
+                    tokio::time::Instant::now() + TEACHER_INTERACTION_COMPLETION_WAIT;
                 let (reply_tx, mut reply_rx) =
                     tokio_mpsc::channel(TEACHER_INTERACTION_PROGRESS_CAPACITY);
                 let dispatch = TeacherInteractionDispatch {
@@ -3314,7 +3325,27 @@ async fn run_established_session(
                     TeacherInteractionDispatchOutcome::Backpressure
                 } else {
                     match teacher_interactions.tx.try_send(dispatch) {
-                        Ok(()) => await_teacher_interaction_dispatch(commit, &mut reply_rx).await,
+                        Ok(()) => {
+                            let outcome = tokio::select! {
+                                result = await_teacher_interaction_dispatch(
+                                    commit.clone(), &mut reply_rx, reply_deadline,
+                                ) => result,
+                                _ = connection.closed() => {
+                                    commit.cancel();
+                                    return;
+                                }
+                            };
+                            match outcome {
+                                Ok(outcome) => outcome,
+                                Err(TeacherInteractionOutcomeUnknown) => {
+                                    connection.close(
+                                        0_u32.into(),
+                                        b"teacher interaction outcome unknown",
+                                    );
+                                    return;
+                                }
+                            }
+                        }
                         Err(mpsc::TrySendError::Full(_)) => {
                             TeacherInteractionDispatchOutcome::Backpressure
                         }
@@ -3358,7 +3389,7 @@ async fn run_established_session(
                     pending_teacher_terminal = Some(PendingTeacherTerminal {
                         request_id,
                         kind,
-                        deadline: tokio::time::Instant::now() + TEACHER_INTERACTION_COMPLETION_WAIT,
+                        deadline: reply_deadline,
                         reply_rx,
                     });
                 }
@@ -4823,6 +4854,77 @@ mod tests {
                 WireMediaTransport::Webrtc as i32,
             ]
         );
+    }
+
+    #[test]
+    fn teacher_dispatch_preserves_known_replies_and_bounds_unknown_outcomes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test Tokio runtime");
+        runtime.block_on(async {
+            let (reply_tx, mut reply_rx) = tokio_mpsc::channel(1);
+            let committed = SystemActionCommit::pending();
+            assert!(committed.try_commit());
+            reply_tx
+                .try_send(TeacherInteractionDispatchOutcome::Result(
+                    TeacherInteractionResult {
+                        kind: TeacherInteractionKind::Message as i32,
+                        state: TeacherInteractionState::Completed as i32,
+                        diagnostic: String::new(),
+                    },
+                ))
+                .expect("known result queued");
+            assert!(matches!(
+                await_teacher_interaction_dispatch(
+                    committed.clone(), &mut reply_rx,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                ).await,
+                Ok(TeacherInteractionDispatchOutcome::Result(result))
+                    if result.state == TeacherInteractionState::Completed as i32
+            ));
+            assert!(matches!(
+                await_teacher_interaction_dispatch(
+                    committed.clone(),
+                    &mut reply_rx,
+                    tokio::time::Instant::now(),
+                )
+                .await,
+                Err(TeacherInteractionOutcomeUnknown)
+            ));
+            drop(reply_tx);
+            assert!(matches!(
+                await_teacher_interaction_dispatch(
+                    committed,
+                    &mut reply_rx,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await,
+                Err(TeacherInteractionOutcomeUnknown)
+            ));
+        });
+    }
+
+    #[test]
+    fn teacher_dispatch_expiry_cancels_an_uncommitted_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test Tokio runtime");
+        runtime.block_on(async {
+            let (_reply_tx, mut reply_rx) = tokio_mpsc::channel(1);
+            let commit = SystemActionCommit::pending();
+            assert!(matches!(
+                await_teacher_interaction_dispatch(
+                    commit.clone(),
+                    &mut reply_rx,
+                    tokio::time::Instant::now(),
+                )
+                .await,
+                Ok(TeacherInteractionDispatchOutcome::TimedOut)
+            ));
+            assert!(!commit.try_commit());
+        });
     }
 
     #[test]
