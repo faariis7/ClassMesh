@@ -179,6 +179,51 @@ impl SystemActionCommit {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CommittedReplyUnknown;
+
+#[derive(Debug, PartialEq, Eq)]
+enum DispatchReply<T> {
+    Received(T),
+    Dropped,
+    TimedOut,
+}
+
+async fn receive_dispatch_reply<T>(
+    deadline: tokio::time::Instant,
+    reply: impl Future<Output = Option<T>>,
+) -> DispatchReply<T> {
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => DispatchReply::TimedOut,
+        result = reply => match result {
+            Some(outcome) => DispatchReply::Received(outcome),
+            None => DispatchReply::Dropped,
+        },
+    }
+}
+
+fn settle_dispatch_reply<T>(
+    commit: &SystemActionCommit,
+    reply: DispatchReply<T>,
+    reply_dropped: T,
+    timed_out: T,
+    cancelled: T,
+) -> Result<T, CommittedReplyUnknown> {
+    let no_reply = match reply {
+        DispatchReply::Received(outcome) => return Ok(outcome),
+        DispatchReply::Dropped => reply_dropped,
+        DispatchReply::TimedOut => timed_out,
+    };
+    if commit.cancel() {
+        Ok(no_reply)
+    } else if commit.is_committed() {
+        Err(CommittedReplyUnknown)
+    } else {
+        Ok(cancelled)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SystemActionDispatchOutcome {
     Accepted,
@@ -522,32 +567,22 @@ fn teacher_interaction_failure(
     }
 }
 
-async fn await_teacher_interaction_dispatch(
-    commit: SystemActionCommit,
-    reply_rx: &mut tokio_mpsc::Receiver<TeacherInteractionDispatchOutcome>,
-) -> TeacherInteractionDispatchOutcome {
-    match tokio::time::timeout(TEACHER_INTERACTION_REPLY_TIMEOUT, reply_rx.recv()).await {
-        Ok(Some(outcome)) => outcome,
-        Ok(None) => TeacherInteractionDispatchOutcome::ReplyDropped,
-        Err(_) if commit.cancel() => TeacherInteractionDispatchOutcome::TimedOut,
-        // Preserve the pre-existing fail-closed behavior for an already
-        // committed command: an ambiguous timeout is not a definitive failure.
-        Err(_) if commit.is_committed() => reply_rx
-            .recv()
-            .await
-            .unwrap_or(TeacherInteractionDispatchOutcome::ReplyDropped),
-        Err(_) => TeacherInteractionDispatchOutcome::Cancelled,
-    }
-}
-
-/// One in-flight authenticated Teacher command, bounded by its original
-/// deadline. Crucially, this is polled concurrently with other control and
-/// heartbeat frames, never awaited inline after returning Accepted.
-struct PendingTeacherTerminal {
+/// The first Worker reply and the terminal result after Accepted each have an
+/// absolute deadline and yield to other control frames while pending.
+struct PendingTeacherReply {
     request_id: u64,
     kind: TeacherInteractionKind,
     deadline: tokio::time::Instant,
     reply_rx: tokio_mpsc::Receiver<TeacherInteractionDispatchOutcome>,
+    initial_commit: Option<SystemActionCommit>,
+}
+
+impl Drop for PendingTeacherReply {
+    fn drop(&mut self) {
+        if let Some(commit) = &self.initial_commit {
+            commit.cancel();
+        }
+    }
 }
 
 /// A Worker result does not confer Teacher authorization. Re-sample the
@@ -582,18 +617,15 @@ fn live_peer_authorized(
     peer.identity.authorize(snapshot.store(), permission, now)
 }
 
-async fn wait_teacher_terminal_or_expiry(
-    pending: &mut Option<PendingTeacherTerminal>,
-) -> Option<TeacherInteractionDispatchOutcome> {
+async fn wait_teacher_reply_or_expiry(
+    pending: &mut Option<PendingTeacherReply>,
+) -> DispatchReply<TeacherInteractionDispatchOutcome> {
     let Some(pending) = pending.as_mut() else {
         return std::future::pending().await;
     };
     // Use an absolute deadline so unrelated heartbeat/media traffic cannot
     // reset the clock and hold an old authenticated request forever.
-    tokio::time::timeout_at(pending.deadline, pending.reply_rx.recv())
-        .await
-        .ok()
-        .flatten()
+    receive_dispatch_reply(pending.deadline, pending.reply_rx.recv()).await
 }
 
 #[cfg(test)]
@@ -1968,7 +2000,7 @@ async fn run_established_session(
         }
     });
     let _receive_pump = ReceivePumpGuard(receive_pump);
-    let mut pending_teacher_terminal: Option<PendingTeacherTerminal> = None;
+    let mut pending_teacher_reply: Option<PendingTeacherReply> = None;
     let mut presentation_epoch = None;
     let mut worker_tick = tokio::time::interval(Duration::from_millis(250));
     worker_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1991,23 +2023,41 @@ async fn run_established_session(
         }
         let mut envelope = tokio::select! {
             _ = worker_tick.tick(), if teacher => continue,
-            terminal = wait_teacher_terminal_or_expiry(&mut pending_teacher_terminal) => {
+            reply = wait_teacher_reply_or_expiry(&mut pending_teacher_reply) => {
                 if retire_route(presentation_epoch) {
                     return;
                 }
-                let Some(pending) = pending_teacher_terminal.take() else {
+                let Some(mut pending) = pending_teacher_reply.take() else {
                     continue;
                 };
-                let Some(outcome) = terminal else {
-                    // Absence of actual Worker confirmation is never reported
-                    // as Completed, and cannot block the authenticated peer.
+                if let DispatchReply::Received(TeacherInteractionDispatchOutcome::Result(result)) = &reply
+                    && (result.kind != pending.kind as i32
+                        || classmesh_protocol::teacher_interaction::validate_result(result).is_err())
+                {
+                    pending_teacher_reply = Some(pending);
                     continue;
+                }
+                let initial = pending.initial_commit.is_some();
+                let outcome = if let Some(commit) = &pending.initial_commit {
+                    let Ok(outcome) = settle_dispatch_reply(
+                        commit,
+                        reply,
+                        TeacherInteractionDispatchOutcome::ReplyDropped,
+                        TeacherInteractionDispatchOutcome::TimedOut,
+                        TeacherInteractionDispatchOutcome::Cancelled,
+                    ) else {
+                        connection.close(0_u32.into(), b"Teacher interaction result unknown");
+                        return;
+                    };
+                    outcome
+                } else {
+                    let DispatchReply::Received(outcome) = reply else { continue; };
+                    outcome
                 };
                 let result = teacher_interaction_failure(pending.kind, outcome);
-                // Worker routing already deduplicates Accepted. Do not let a
-                // duplicate or malformed interim result become terminal ACK.
-                if result.state == TeacherInteractionState::Accepted as i32 {
-                    pending_teacher_terminal = Some(pending);
+                let accepted = result.state == TeacherInteractionState::Accepted as i32;
+                if accepted && !initial {
+                    pending_teacher_reply = Some(pending);
                     continue;
                 }
                 if !teacher_interaction_result_authorized(
@@ -2037,6 +2087,11 @@ async fn run_established_session(
                     return;
                 }
                 outbound_sequence = next_sequence;
+                if accepted {
+                    pending.initial_commit = None;
+                    pending.deadline = tokio::time::Instant::now() + TEACHER_INTERACTION_COMPLETION_WAIT;
+                    pending_teacher_reply = Some(pending);
+                }
                 continue;
             }
             inbound = inbound_rx.recv() => {
@@ -3298,7 +3353,7 @@ async fn run_established_session(
                 }
                 let request_id = envelope.request_id;
                 let commit = SystemActionCommit::pending();
-                let (reply_tx, mut reply_rx) =
+                let (reply_tx, reply_rx) =
                     tokio_mpsc::channel(TEACHER_INTERACTION_PROGRESS_CAPACITY);
                 let dispatch = TeacherInteractionDispatch {
                     control_session_id: session.control_session_id,
@@ -3307,14 +3362,22 @@ async fn run_established_session(
                     commit: commit.clone(),
                     reply_tx,
                 };
-                let outcome = if pending_teacher_terminal.is_some() {
-                    // Exactly one pending final Worker result may own this
-                    // enrolled control session. The uncommitted dispatch is
-                    // dropped without starting a second execution.
+                let outcome = if pending_teacher_reply.is_some() {
+                    // One Worker interaction may own this route at a time.
                     TeacherInteractionDispatchOutcome::Backpressure
                 } else {
                     match teacher_interactions.tx.try_send(dispatch) {
-                        Ok(()) => await_teacher_interaction_dispatch(commit, &mut reply_rx).await,
+                        Ok(()) => {
+                            pending_teacher_reply = Some(PendingTeacherReply {
+                                request_id,
+                                kind,
+                                deadline: tokio::time::Instant::now()
+                                    + TEACHER_INTERACTION_REPLY_TIMEOUT,
+                                reply_rx,
+                                initial_commit: Some(commit),
+                            });
+                            continue;
+                        }
                         Err(mpsc::TrySendError::Full(_)) => {
                             TeacherInteractionDispatchOutcome::Backpressure
                         }
@@ -3323,14 +3386,11 @@ async fn run_established_session(
                         }
                     }
                 };
-                // Dispatch may have awaited a Worker while the enrolled
-                // credential expired or its exact permission was removed.
                 if !teacher_interaction_result_authorized(live_authorization, peer, kind) {
                     connection.close(0_u32.into(), b"Teacher interaction authorization revoked");
                     return;
                 }
                 let result = teacher_interaction_failure(kind, outcome);
-                let is_accepted = result.state == TeacherInteractionState::Accepted as i32;
                 let Some(next_sequence) = outbound_sequence.checked_add(1) else {
                     connection.close(0_u32.into(), b"control sequence exhausted");
                     return;
@@ -3354,14 +3414,6 @@ async fn run_established_session(
                     return;
                 }
                 outbound_sequence = next_sequence;
-                if is_accepted {
-                    pending_teacher_terminal = Some(PendingTeacherTerminal {
-                        request_id,
-                        kind,
-                        deadline: tokio::time::Instant::now() + TEACHER_INTERACTION_COMPLETION_WAIT,
-                        reply_rx,
-                    });
-                }
             }
             Some(control_envelope::Payload::FileTransferOffer(_))
             | Some(control_envelope::Payload::FileTransferChunk(_))
@@ -4041,17 +4093,18 @@ mod tests {
             .expect("test Tokio runtime");
         runtime.block_on(async {
             let (terminal_tx, terminal_rx) = tokio_mpsc::channel(2);
-            let mut pending = Some(PendingTeacherTerminal {
+            let mut pending = Some(PendingTeacherReply {
                 request_id: 51,
                 kind: TeacherInteractionKind::Message,
                 deadline: tokio::time::Instant::now() + Duration::from_millis(80),
                 reply_rx: terminal_rx,
+                initial_commit: None,
             });
             let (inbound_tx, mut inbound_rx) = tokio_mpsc::channel::<ControlInboundEvent>(1);
             inbound_tx.send(ControlInboundEvent::Timeout).await.unwrap();
             let unrelated_won = tokio::select! {
                 input = inbound_rx.recv() => matches!(input, Some(ControlInboundEvent::Timeout)),
-                _ = wait_teacher_terminal_or_expiry(&mut pending) => false,
+                _ = wait_teacher_reply_or_expiry(&mut pending) => false,
             };
             assert!(unrelated_won, "one accepted message must not stall live heartbeat/control processing");
             terminal_tx.try_send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
@@ -4059,17 +4112,18 @@ mod tests {
                 state: TeacherInteractionState::Completed as i32,
                 diagnostic: String::new(),
             })).unwrap();
-            assert!(matches!(wait_teacher_terminal_or_expiry(&mut pending).await, Some(TeacherInteractionDispatchOutcome::Result(result)) if result.state == TeacherInteractionState::Completed as i32));
+            assert!(matches!(wait_teacher_reply_or_expiry(&mut pending).await, DispatchReply::Received(TeacherInteractionDispatchOutcome::Result(result)) if result.state == TeacherInteractionState::Completed as i32));
             // An accepted command with no subsequent Worker result must never
             // turn the absence of evidence into a fabricated completion.
             let (_unanswered, no_answer) = tokio_mpsc::channel(2);
-            let mut expired = Some(PendingTeacherTerminal {
+            let mut expired = Some(PendingTeacherReply {
                 request_id: 52,
                 kind: TeacherInteractionKind::Message,
                 deadline: tokio::time::Instant::now() + Duration::from_millis(1),
                 reply_rx: no_answer,
+                initial_commit: None,
             });
-            assert!(wait_teacher_terminal_or_expiry(&mut expired).await.is_none());
+            assert_eq!(wait_teacher_reply_or_expiry(&mut expired).await, DispatchReply::TimedOut);
         });
     }
 

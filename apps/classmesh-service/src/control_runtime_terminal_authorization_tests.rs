@@ -7,7 +7,8 @@ use classmesh_control::handshake::client_hello;
 use classmesh_control::quic::{accept, connect, enrolled_client_config};
 use classmesh_protocol::ControlRole;
 use classmesh_protocol::control_wire::{
-    OpenTarget, TeacherMessage, open_target, teacher_interaction_request,
+    Heartbeat, MediaHealth as WireMediaHealth, OpenTarget, TeacherMessage, open_target,
+    teacher_interaction_request,
 };
 use classmesh_security::{CredentialFingerprint, CredentialRecord, Principal, PrincipalKind};
 use rcgen::generate_simple_self_signed;
@@ -28,6 +29,58 @@ enum PolicyChange {
 enum MissingReply {
     Silent,
     Dropped,
+    DisconnectedBeforeCommit,
+}
+
+async fn assert_heartbeat_ack(
+    channel: &mut ControlChannel,
+    session: &EstablishedControlSession,
+    sequence: u64,
+) {
+    channel
+        .send(&ControlEnvelope {
+            control_session_id: session.control_session_id,
+            sequence,
+            protocol_version: Some(WireProtocolVersion {
+                major: u32::from(session.negotiated.version.major),
+                minor: u32::from(session.negotiated.version.minor),
+            }),
+            request_id: 0,
+            payload: Some(control_envelope::Payload::Heartbeat(Heartbeat {
+                control_session_id: session.control_session_id,
+                monotonic_time_us: sequence,
+                media: WireMediaHealth::Idle as i32,
+            })),
+        })
+        .await
+        .unwrap();
+    let ack = channel.receive().await.unwrap();
+    assert_eq!(ack.control_session_id, session.control_session_id);
+    assert!(
+        matches!(ack.payload, Some(control_envelope::Payload::HeartbeatAck(ack))
+        if ack.heartbeat_sequence == sequence)
+    );
+}
+
+async fn serve_fixture(
+    connection: &quinn::Connection,
+    config: &ServerHelloConfig,
+    initial: &AuthorizationStore,
+    runtime: EstablishedSessionRuntime<'_>,
+) {
+    let mut channel = ControlChannel::accept(connection, DEFAULT_IO_TIMEOUT)
+        .await
+        .unwrap();
+    let (session, peer) = server_hello_enrolled(
+        connection,
+        &mut channel,
+        config,
+        initial,
+        unix_time_ms().unwrap(),
+    )
+    .await
+    .unwrap();
+    run_established_session(connection, channel, &session, peer, runtime).await;
 }
 
 fn run_case(kind: TeacherInteractionKind, change: PolicyChange, accepted_first: bool) {
@@ -98,6 +151,13 @@ fn run_interaction(
             let (client_conn, server_conn) = tokio::try_join!(
                 connect(&client, address, "classmesh.local"), accept(&server)
             ).unwrap();
+            let concurrent = if matches!(missing_reply, Some(MissingReply::Silent)) {
+                Some(tokio::try_join!(
+                    connect(&client, address, "classmesh.local"), accept(&server)
+                ).unwrap())
+            } else {
+                None
+            };
             let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(1);
             let teacher_interactions = TeacherInteractionDispatchChannels { tx: dispatch_tx };
             let input = InputDispatchState {
@@ -137,21 +197,23 @@ fn run_interaction(
                 local_capabilities: capabilities.clone(),
                 control_session_id: 77,
             };
-            let server_future = async {
-                let mut channel = ControlChannel::accept(&server_conn, DEFAULT_IO_TIMEOUT).await.unwrap();
-                let (session, peer) = server_hello_enrolled(
-                    &server_conn, &mut channel, &config, &initial, unix_time_ms().unwrap(),
-                ).await.unwrap();
-                run_established_session(
-                    &server_conn, channel, &session, peer,
-                    EstablishedSessionRuntime {
-                        authorization: &authorization, input: &input, system_actions: &system_actions,
-                        teacher_interactions: &teacher_interactions, clipboard_reads: &clipboard_reads,
-                        file_transfers: &file_transfers, media: &media, presentation_dispatch: &presentation_dispatch,
-                        presentation_feedback: &presentation_feedback, worker_capabilities: &worker_capabilities,
-                        admitted_worker: Some(1), presentation: &presentation, multicast_interface: None,
-                    }
-                ).await;
+            let runtime = EstablishedSessionRuntime {
+                authorization: &authorization, input: &input, system_actions: &system_actions,
+                teacher_interactions: &teacher_interactions, clipboard_reads: &clipboard_reads,
+                file_transfers: &file_transfers, media: &media, presentation_dispatch: &presentation_dispatch,
+                presentation_feedback: &presentation_feedback, worker_capabilities: &worker_capabilities,
+                admitted_worker: Some(1), presentation: &presentation, multicast_interface: None,
+            };
+            let server_future = serve_fixture(&server_conn, &config, &initial, runtime);
+            let concurrent_server_future = async {
+                if let Some((_, connection)) = &concurrent {
+                    let config = ServerHelloConfig {
+                        control_session_id: 78,
+                        local_version: PROTOCOL_VERSION,
+                        local_capabilities: config.local_capabilities.clone(),
+                    };
+                    serve_fixture(connection, &config, &initial, runtime).await;
+                }
             };
             let client_future = async {
                 let mut channel = ControlChannel::open(&client_conn, DEFAULT_IO_TIMEOUT).await.unwrap();
@@ -192,14 +254,33 @@ fn run_interaction(
                     }
                 }).await.unwrap();
                 assert_eq!(dispatch.request_id, 91);
+                if matches!(missing_reply, Some(MissingReply::DisconnectedBeforeCommit)) {
+                    client_conn.close(0_u32.into(), b"fixture disconnect before commit");
+                    dispatch.reply_tx.closed().await;
+                    assert!(!dispatch.commit.try_commit(), "route teardown must cancel an uncommitted request");
+                    assert!(matches!(dispatch_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                    return;
+                }
                 assert!(dispatch.commit.try_commit());
                 if let Some(missing_reply) = missing_reply {
+                    let mut concurrent_session = None;
                     let held_reply = match missing_reply {
-                        MissingReply::Silent => Some(dispatch.reply_tx),
+                        MissingReply::Silent => {
+                            assert_heartbeat_ack(&mut channel, &session, 3).await;
+                            let (connection, _) = concurrent.as_ref().unwrap();
+                            let mut channel = ControlChannel::open(connection, DEFAULT_IO_TIMEOUT).await.unwrap();
+                            let session = client_hello(&mut channel, &hello).await.unwrap();
+                            assert_eq!(session.control_session_id, 78);
+                            assert_heartbeat_ack(&mut channel, &session, 2).await;
+                            assert!(client_conn.close_reason().is_none());
+                            concurrent_session = Some((connection, channel, session));
+                            Some(dispatch.reply_tx)
+                        }
                         MissingReply::Dropped => {
                             drop(dispatch.reply_tx);
                             None
                         }
+                        MissingReply::DisconnectedBeforeCommit => unreachable!(),
                     };
                     let closed = tokio::time::timeout(
                         TEACHER_INTERACTION_REPLY_TIMEOUT + Duration::from_secs(2),
@@ -223,6 +304,27 @@ fn run_interaction(
                     assert!(dispatch.commit.is_committed());
                     assert!(!dispatch.commit.try_commit(), "the expired route must not reopen the commit");
                     assert!(matches!(dispatch_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                    if let Some((connection, mut channel, session)) = concurrent_session {
+                        assert_heartbeat_ack(&mut channel, &session, 3).await;
+                        connection.close(0_u32.into(), b"concurrent fixture finished");
+
+                        let (reconnected, server_side) = tokio::try_join!(
+                            connect(&client, address, "classmesh.local"), accept(&server)
+                        ).unwrap();
+                        let config = ServerHelloConfig {
+                            control_session_id: 79,
+                            local_version: PROTOCOL_VERSION,
+                            local_capabilities: hello.capabilities.clone(),
+                        };
+                        tokio::join!(serve_fixture(&server_side, &config, &initial, runtime), async {
+                            let mut channel = ControlChannel::open(&reconnected, DEFAULT_IO_TIMEOUT).await.unwrap();
+                            let session = client_hello(&mut channel, &hello).await.unwrap();
+                            assert_eq!(session.control_session_id, 79);
+                            assert_heartbeat_ack(&mut channel, &session, 2).await;
+                            assert!(matches!(dispatch_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                            reconnected.close(0_u32.into(), b"reconnect fixture finished");
+                        });
+                    }
                     return;
                 }
                 if accepted_first {
@@ -233,6 +335,18 @@ fn run_interaction(
                     assert_eq!(accepted.request_id, 91);
                     assert!(matches!(accepted.payload, Some(control_envelope::Payload::TeacherInteractionResult(r))
                         if r.state == TeacherInteractionState::Accepted as i32 && r.kind == kind as i32));
+                    dispatch.reply_tx.send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
+                        kind: kind as i32, state: TeacherInteractionState::Accepted as i32, diagnostic: String::new(),
+                    })).await.unwrap();
+                    assert_heartbeat_ack(&mut channel, &session, 3).await;
+                } else if matches!(change, PolicyChange::Unchanged) {
+                    dispatch.reply_tx.send(TeacherInteractionDispatchOutcome::Result(TeacherInteractionResult {
+                        kind: TeacherInteractionKind::OpenTarget as i32,
+                        state: TeacherInteractionState::Completed as i32,
+                        diagnostic: String::new(),
+                    })).await.unwrap();
+                    // Withhold the matching reply until the control route handles a new frame.
+                    assert_heartbeat_ack(&mut channel, &session, 3).await;
                 }
                 let mut changed = teacher;
                 match change {
@@ -262,7 +376,7 @@ fn run_interaction(
                         "expected explicit authorization retirement");
                 }
             };
-            tokio::join!(server_future, client_future);
+            tokio::join!(server_future, client_future, concurrent_server_future);
         }).await.expect("bounded actual Service loop");
     });
 }
@@ -324,5 +438,15 @@ fn dropped_committed_interaction_retires_actual_service_route() {
         PolicyChange::Unchanged,
         false,
         Some(MissingReply::Dropped),
+    );
+}
+
+#[test]
+fn disconnected_interaction_cancels_uncommitted_work() {
+    run_interaction(
+        TeacherInteractionKind::Message,
+        PolicyChange::Unchanged,
+        false,
+        Some(MissingReply::DisconnectedBeforeCommit),
     );
 }
