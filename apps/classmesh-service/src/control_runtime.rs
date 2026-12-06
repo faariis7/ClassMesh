@@ -567,12 +567,13 @@ fn teacher_interaction_failure(
     }
 }
 
-/// The first Worker reply and the terminal result after Accepted each have an
-/// absolute deadline and yield to other control frames while pending.
+/// The admission deadline can cancel pending work. Once committed, one
+/// completion deadline covers both the first reply and any terminal result.
 struct PendingTeacherReply {
     request_id: u64,
     kind: TeacherInteractionKind,
     deadline: tokio::time::Instant,
+    completion_deadline: tokio::time::Instant,
     reply_rx: tokio_mpsc::Receiver<TeacherInteractionDispatchOutcome>,
     initial_commit: Option<SystemActionCommit>,
 }
@@ -2038,21 +2039,35 @@ async fn run_established_session(
                     continue;
                 }
                 let initial = pending.initial_commit.is_some();
+                let admission_elapsed = matches!(&reply, DispatchReply::TimedOut)
+                    && pending.deadline < pending.completion_deadline;
                 let outcome = if let Some(commit) = &pending.initial_commit {
-                    let Ok(outcome) = settle_dispatch_reply(
+                    settle_dispatch_reply(
                         commit,
                         reply,
                         TeacherInteractionDispatchOutcome::ReplyDropped,
                         TeacherInteractionDispatchOutcome::TimedOut,
                         TeacherInteractionDispatchOutcome::Cancelled,
-                    ) else {
-                        connection.close(0_u32.into(), b"Teacher interaction result unknown");
-                        return;
-                    };
-                    outcome
+                    )
                 } else {
-                    let DispatchReply::Received(outcome) = reply else { continue; };
-                    outcome
+                    match reply {
+                        DispatchReply::Received(outcome) => Ok(outcome),
+                        DispatchReply::Dropped | DispatchReply::TimedOut => Err(CommittedReplyUnknown),
+                    }
+                };
+                let outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(CommittedReplyUnknown) if admission_elapsed => {
+                        pending.deadline = pending.completion_deadline;
+                        pending_teacher_reply = Some(pending);
+                        continue;
+                    }
+                    Err(CommittedReplyUnknown) => {
+                        connection.close(
+                            SERVICE_RECONNECT_CODE.into(), b"Teacher interaction result unknown",
+                        );
+                        return;
+                    }
                 };
                 let result = teacher_interaction_failure(pending.kind, outcome);
                 let accepted = result.state == TeacherInteractionState::Accepted as i32;
@@ -2089,7 +2104,7 @@ async fn run_established_session(
                 outbound_sequence = next_sequence;
                 if accepted {
                     pending.initial_commit = None;
-                    pending.deadline = tokio::time::Instant::now() + TEACHER_INTERACTION_COMPLETION_WAIT;
+                    pending.deadline = pending.completion_deadline;
                     pending_teacher_reply = Some(pending);
                 }
                 continue;
@@ -3368,11 +3383,13 @@ async fn run_established_session(
                 } else {
                     match teacher_interactions.tx.try_send(dispatch) {
                         Ok(()) => {
+                            let admitted_at = tokio::time::Instant::now();
                             pending_teacher_reply = Some(PendingTeacherReply {
                                 request_id,
                                 kind,
-                                deadline: tokio::time::Instant::now()
-                                    + TEACHER_INTERACTION_REPLY_TIMEOUT,
+                                deadline: admitted_at + TEACHER_INTERACTION_REPLY_TIMEOUT,
+                                completion_deadline: admitted_at
+                                    + TEACHER_INTERACTION_COMPLETION_WAIT,
                                 reply_rx,
                                 initial_commit: Some(commit),
                             });
@@ -4093,10 +4110,12 @@ mod tests {
             .expect("test Tokio runtime");
         runtime.block_on(async {
             let (terminal_tx, terminal_rx) = tokio_mpsc::channel(2);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
             let mut pending = Some(PendingTeacherReply {
                 request_id: 51,
                 kind: TeacherInteractionKind::Message,
-                deadline: tokio::time::Instant::now() + Duration::from_millis(80),
+                deadline,
+                completion_deadline: deadline,
                 reply_rx: terminal_rx,
                 initial_commit: None,
             });
@@ -4116,10 +4135,12 @@ mod tests {
             // An accepted command with no subsequent Worker result must never
             // turn the absence of evidence into a fabricated completion.
             let (_unanswered, no_answer) = tokio_mpsc::channel(2);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
             let mut expired = Some(PendingTeacherReply {
                 request_id: 52,
                 kind: TeacherInteractionKind::Message,
-                deadline: tokio::time::Instant::now() + Duration::from_millis(1),
+                deadline,
+                completion_deadline: deadline,
                 reply_rx: no_answer,
                 initial_commit: None,
             });
