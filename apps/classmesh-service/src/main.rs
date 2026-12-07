@@ -2537,7 +2537,7 @@ mod windows_service_app {
                     Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
                 };
 
-                if dispatch.request_id == 0 || !dispatch.commit.try_commit() {
+                if dispatch.request_id == 0 {
                     let _ = dispatch
                         .reply_tx
                         .send(SystemActionDispatchOutcome::Cancelled);
@@ -2545,13 +2545,30 @@ mod windows_service_app {
                 }
 
                 let outcome = match system_action_worker_command(dispatch.action.action()) {
-                    Some(command) => match supervisor.active_session() {
-                        Some(session) => {
-                            worker_system_action_outcome(workers.send_control(session, command))
+                    Some(command) => {
+                        // Do not resolve a queued Lock against a replacement Worker.
+                        let session = bound_system_action_session(dispatch.worker, |binding| {
+                            supervisor.active_session() == Some(SessionId(binding.session_id))
+                                && workers.owns_worker_binding(binding)
+                        });
+                        match session {
+                            Some(session) => dispatch
+                                .commit
+                                .dispatch(|| {
+                                    worker_system_action_outcome(
+                                        workers.send_control(session, command),
+                                    )
+                                })
+                                .unwrap_or(SystemActionDispatchOutcome::Cancelled),
+                            None => SystemActionDispatchOutcome::WorkerUnavailable,
                         }
-                        None => SystemActionDispatchOutcome::WorkerUnavailable,
-                    },
-                    None => power_system_action_outcome(power_executor.execute(dispatch.action)),
+                    }
+                    None => dispatch
+                        .commit
+                        .dispatch(|| {
+                            power_system_action_outcome(power_executor.execute(dispatch.action))
+                        })
+                        .unwrap_or(SystemActionDispatchOutcome::Cancelled),
                 };
                 let _ = dispatch.reply_tx.send(outcome);
             }
@@ -3880,6 +3897,15 @@ mod windows_service_app {
         }
     }
 
+    fn bound_system_action_session(
+        admitted: Option<WorkerRouteBinding>,
+        owns_binding: impl FnOnce(WorkerRouteBinding) -> bool,
+    ) -> Option<SessionId> {
+        admitted
+            .filter(|binding| owns_binding(*binding))
+            .map(|binding| SessionId(binding.session_id))
+    }
+
     fn worker_system_action_outcome(
         result: Result<(), WorkerControlSendError>,
     ) -> SystemActionDispatchOutcome {
@@ -4843,6 +4869,21 @@ mod windows_service_app {
                 system_action_worker_command(SystemAction::Unspecified),
                 None
             );
+        }
+
+        #[test]
+        fn worker_system_action_preserves_its_admitted_binding() {
+            let binding = WorkerRouteBinding {
+                generation: 7,
+                process_id: 17,
+                session_id: 3,
+            };
+            assert_eq!(
+                bound_system_action_session(Some(binding), |observed| observed == binding),
+                Some(SessionId(3))
+            );
+            assert_eq!(bound_system_action_session(None, |_| unreachable!()), None);
+            assert_eq!(bound_system_action_session(Some(binding), |_| false), None);
         }
 
         #[test]
