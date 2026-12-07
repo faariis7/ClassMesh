@@ -62,6 +62,10 @@ fn checkpoint(token: &str, kid: &str, key: &[u8]) -> GrantCheckpoint {
     cp
 }
 fn time(device: &str) -> TimeCheckpoint {
+    time_with_request_delay(device, 0)
+}
+
+fn time_with_request_delay(device: &str, delay_ms: u64) -> TimeCheckpoint {
     let rng = SystemRandom::new();
     let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let signer =
@@ -86,11 +90,63 @@ fn time(device: &str) -> TimeCheckpoint {
             device,
             challenge: CHALLENGE,
             boot: BOOT,
-            sent_ms: 1000,
+            sent_ms: 1000 - delay_ms,
             received_ms: 1000,
         },
     )
     .unwrap()
+}
+
+#[test]
+fn retained_renewal_waits_for_the_conservative_issuance_boundary() {
+    use classmesh_security::commercial_retained_state::{
+        TestRetainedTimeAdvance, prepare_test_retained_update,
+    };
+    let fixture = fixture();
+    let key = key(&fixture);
+    let kid = fixture["kid"].as_str().unwrap();
+    let initial = token(&fixture, "initial");
+    let renewed = token(&fixture, "renewed");
+    let clock = time_with_request_delay(SCOPE, 900);
+    let grant = checkpoint(&initial, kid, &key);
+    let committed = encode_test_retained_state(2, &initial, &grant, &clock, identity()).unwrap();
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, &committed).unwrap();
+    let evidence = TestRetainedSession {
+        identity: identity(),
+        grant_kid: kid,
+        grant_key: &key,
+        reference: Some(&reference),
+        primary: Some(BlobSlot {
+            generation: 2,
+            bytes: &committed,
+        }),
+        staged: None,
+        boot: BOOT,
+        tick_ms: 100_999,
+    };
+    let decode = |_: &str, bytes: &[u8]| Some(Zeroizing::new(bytes.to_vec()));
+    let advance = |session| {
+        prepare_test_retained_update(session, &renewed, TestRetainedTimeAdvance::Observe, decode)
+    };
+    assert!(advance(evidence).is_err());
+    assert_eq!(
+        evaluate_test_retained_session(
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            evidence,
+            decode
+        ),
+        LocalDecision::Allow
+    );
+    assert_eq!(
+        advance(TestRetainedSession {
+            tick_ms: 101_000,
+            ..evidence
+        })
+        .unwrap()
+        .generation(),
+        3
+    );
 }
 
 #[test]
