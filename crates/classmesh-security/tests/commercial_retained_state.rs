@@ -740,6 +740,56 @@ fn prepared_refresh_requires_signed_fresh_anchor_bound_to_current_context() {
         ),
         LocalDecision::Deny
     );
+    let same_boot_clock = time_with_request_delay(SCOPE, 900);
+    let same_boot_bytes =
+        encode_test_retained_state(2, &old, &cp, &same_boot_clock, identity()).unwrap();
+    let same_boot_ref = ProtectedReference::for_candidate(SCOPE, 2, &same_boot_bytes).unwrap();
+    let delayed_request = TimeRequest {
+        boot: BOOT,
+        sent_ms: 99_000,
+        received_ms: 101_000,
+        ..request
+    };
+    let same_boot = TestRetainedSession {
+        reference: Some(&same_boot_ref),
+        primary: Some(BlobSlot {
+            generation: 2,
+            bytes: &same_boot_bytes,
+        }),
+        boot: BOOT,
+        tick_ms: delayed_request.received_ms,
+        ..e
+    };
+    let renewed = prepare_test_retained_update(
+        same_boot,
+        &next,
+        TestRetainedTimeAdvance::Refresh {
+            token: &stale,
+            kid: time_kid,
+            key: signer.public_key().as_ref(),
+            request: delayed_request,
+        },
+        decode,
+    )
+    .expect("the same-boot time evidence already proves issuance at the response tick");
+    let renewed_ref = ProtectedReference::for_candidate(SCOPE, 3, renewed.plaintext()).unwrap();
+    assert_eq!(
+        evaluate_test_retained_session(
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            TestRetainedSession {
+                reference: Some(&renewed_ref),
+                primary: Some(BlobSlot {
+                    generation: 3,
+                    bytes: renewed.plaintext(),
+                }),
+                ..same_boot
+            },
+            decode
+        ),
+        LocalDecision::Allow
+    );
+
     let max =
         encode_test_retained_state(9_007_199_254_740_991, &old, &cp, &clock, identity()).unwrap();
     let max_ref = ProtectedReference::for_candidate(SCOPE, 9_007_199_254_740_991, &max).unwrap();
