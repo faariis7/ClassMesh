@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -140,9 +140,24 @@ impl InputAvailability {
 
 #[derive(Debug, Clone)]
 pub(crate) struct InputDispatchChannels {
-    pub(crate) event_tx: mpsc::SyncSender<InputEvent>,
+    pub(crate) event_tx: mpsc::SyncSender<InputDispatch>,
     pub(crate) cleanup_tx: mpsc::SyncSender<()>,
     pub(crate) availability: Arc<AtomicU8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct InputDispatch {
+    pub(crate) event: InputEvent,
+    pub(crate) worker: WorkerRouteBinding,
+    control_session_id: u64,
+    owner: Arc<AtomicU64>,
+}
+
+impl InputDispatch {
+    pub(crate) fn has_live_owner(&self) -> bool {
+        self.control_session_id != 0
+            && self.owner.load(Ordering::Acquire) == self.control_session_id
+    }
 }
 
 pub(crate) use crate::dispatch_commit::DispatchCommit as SystemActionCommit;
@@ -319,6 +334,7 @@ pub(crate) struct FileTransferDispatch {
     principal_id: PrincipalId,
     pub(crate) control_session_id: u64,
     pub(crate) request_id: u64,
+    pub(crate) route_live: Arc<AtomicBool>,
     payload: FileTransferDispatchPayload,
     pub(crate) commit: SystemActionCommit,
     pub(crate) reply_tx: oneshot::Sender<FileTransferDispatchOutcome>,
@@ -715,6 +731,7 @@ pub(crate) use crate::dispatch_commit::DispatchCommit as MediaStartCommit;
 #[derive(Debug)]
 pub(crate) struct FocusedMediaStart {
     pub(crate) control_session_id: u64,
+    pub(crate) worker: WorkerRouteBinding,
     pub(crate) start: ServiceUdpStreamStart,
     pub(crate) commit: MediaStartCommit,
     pub(crate) reply_tx: oneshot::Sender<Result<(), String>>,
@@ -1864,10 +1881,12 @@ struct EstablishedSessionResources<'a> {
     runtime: EstablishedSessionRuntime<'a>,
     principal_id: PrincipalId,
     session_id: u64,
+    route_live: Arc<AtomicBool>,
 }
 
 impl Drop for EstablishedSessionResources<'_> {
     fn drop(&mut self) {
+        self.route_live.store(false, Ordering::Release);
         let _ = self.runtime.input.release_owner(self.session_id);
         let _ = self
             .runtime
@@ -2023,10 +2042,11 @@ async fn run_established_session(
     runtime: EstablishedSessionRuntime<'_>,
 ) {
     const HELLO_SEQUENCE: u64 = 1;
-    let _resources = EstablishedSessionResources {
+    let resources = EstablishedSessionResources {
         runtime,
         principal_id: peer.identity.principal_id(),
         session_id: session.control_session_id,
+        route_live: Arc::new(AtomicBool::new(true)),
     };
     let EstablishedSessionRuntime {
         authorization,
@@ -2837,6 +2857,11 @@ async fn run_established_session(
                                 );
                                 let dispatch_result = match destination {
                                     Ok(destination) => {
+                                        let Some(worker) = admitted_worker else {
+                                            connection
+                                                .close(0_u32.into(), b"Worker not established");
+                                            return;
+                                        };
                                         let stream_id = u32::try_from(validated.stream_id)
                                             .expect("validated stream id fits media header");
                                         let start = ServiceUdpStreamStart {
@@ -2853,6 +2878,7 @@ async fn run_established_session(
                                         );
                                         match media.start_tx.try_send(FocusedMediaStart {
                                             control_session_id: session.control_session_id,
+                                            worker,
                                             start,
                                             commit: commit.clone(),
                                             reply_tx,
@@ -3748,6 +3774,7 @@ async fn run_established_session(
                     principal_id: peer.identity.principal_id(),
                     control_session_id: session.control_session_id,
                     request_id,
+                    route_live: Arc::clone(&resources.route_live),
                     payload,
                     commit: commit.clone(),
                     reply_tx,
@@ -3967,6 +3994,10 @@ async fn run_established_session(
                             connection.close(0_u32.into(), b"input executor unavailable");
                             return;
                         }
+                        let Some(worker) = admitted_worker else {
+                            connection.close(0_u32.into(), b"Worker not established");
+                            return;
+                        };
                         if !input.try_acquire_owner(session.control_session_id) {
                             eprintln!(
                                 "ClassMesh authorized input rejected: control.command.controller_busy"
@@ -3974,7 +4005,13 @@ async fn run_established_session(
                             connection.close(0_u32.into(), b"interactive controller busy");
                             return;
                         }
-                        match input.channels.event_tx.try_send(event) {
+                        let dispatch = InputDispatch {
+                            event,
+                            worker,
+                            control_session_id: session.control_session_id,
+                            owner: Arc::clone(&input.owner),
+                        };
+                        match input.channels.event_tx.try_send(dispatch) {
                             Ok(()) => {}
                             Err(mpsc::TrySendError::Full(_)) => {
                                 eprintln!(
@@ -4041,7 +4078,11 @@ impl InputDispatchState {
     }
 
     fn release_owner(&self, session_id: u64) -> bool {
-        if self.owner.load(Ordering::Acquire) != session_id {
+        if self
+            .owner
+            .compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return false;
         }
 
@@ -4055,9 +4096,7 @@ impl InputDispatchState {
             }
         }
 
-        self.owner
-            .compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        true
     }
 }
 
@@ -5840,6 +5879,26 @@ mod tests {
         assert!(!binding.matches(11, 53, 1));
         assert!(!binding.matches(10, 54, 1));
         assert!(!binding.matches(10, 53, 2));
+    }
+
+    #[test]
+    fn queued_input_expires_when_its_control_route_releases_ownership() {
+        let owner = Arc::new(AtomicU64::new(41));
+        let dispatch = InputDispatch {
+            event: InputEvent::default(),
+            worker: WorkerRouteBinding {
+                generation: 10,
+                process_id: 53,
+                session_id: 1,
+            },
+            control_session_id: 41,
+            owner: owner.clone(),
+        };
+        assert!(dispatch.has_live_owner());
+        owner.store(0, Ordering::Release);
+        assert!(!dispatch.has_live_owner());
+        owner.store(42, Ordering::Release);
+        assert!(!dispatch.has_live_owner());
     }
 
     #[test]

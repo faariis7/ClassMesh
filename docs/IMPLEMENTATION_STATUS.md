@@ -12,8 +12,12 @@ absolute admission deadlines at the Service consumer, fences queued Teacher
 interaction and clipboard metadata to their authenticated Worker, and
 releases the matching file source when its reply cannot be delivered. macOS
 workspace tests and Clippy, the Windows x64 Service cross-check and release
-verifier regressions passed. This source needs its own hosted CI, Preview
-and independent re-review. [Unified PR](https://github.com/faariis7/ClassMesh/pull/819)
+verifier regressions passed. A second correction fences queued input and
+focused capture, releases abandoned inbound files and holds a read lease
+across both Stable MSI digest and signature verification. The workspace and
+fuzz locks now select serde_json 1.0.157 for RustSec findings RUSTSEC-2026-0649
+and RUSTSEC-2026-0650. This source needs exact-head hosted CI, a Preview and
+independent re-review. [Unified PR](https://github.com/faariis7/ClassMesh/pull/819)
 
 ## Verified Preview checkpoint — 2026-12-07
 

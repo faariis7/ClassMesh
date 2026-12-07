@@ -43,6 +43,14 @@ function Assert-StablePackageSignature {
     Assert-StableAuthenticodeFile $Path $PackageSignerSha256 $TimestampSignerSha256
 }
 
+function Get-ReleaseFileEvidence {
+    param([string]$Path, [string]$Name)
+    $imageVerification = if ($Channel -ceq 'stable' -and $Name.EndsWith('.msi')) {
+        { param($PackagePath) Assert-StablePackageSignature $PackagePath }
+    }
+    Get-InstallerPackageEvidence $Path $Name $imageVerification
+}
+
 function Read-InstallerSignedManifest {
     param([string]$Root)
     $manifest = Read-BoundedExclusiveFile (Join-Path $Root $manifestName) $MaxManifestBytes
@@ -74,11 +82,10 @@ function Test-InstallerReleaseFiles {
             $receipt = Read-MvpJson $path -ExpectedSha256 $file.sha256 -ExpectedBytes $file.bytes
             continue
         }
-        $actual = Get-MvpFileEvidence $path $file.path
+        $actual = Get-ReleaseFileEvidence $path $file.path
         if ($actual.bytes -ne $file.bytes -or $actual.sha256 -cne $file.sha256) {
             throw "Installer release file changed: $($file.path)"
         }
-        if ($file.path.EndsWith('.msi')) { Assert-StablePackageSignature $path }
     }
     Assert-InstallerReleaseIdentity $receipt
     foreach ($field in @('source_revision','version','release_sequence')) {
@@ -113,11 +120,10 @@ if ($operation -ceq 'sign') {
     if ($lines.Count -ne $InstallerReleaseFiles.Count) { throw 'Invalid installer checksum list' }
     $files = foreach ($name in $InstallerReleaseFiles) {
         $path = Join-Path $root $name
-        $evidence = Get-MvpFileEvidence $path $name
+        $evidence = Get-ReleaseFileEvidence $path $name
         if (@($lines -ceq "$($evidence.sha256)  $name").Count -ne 1) {
             throw "Installer build checksum mismatch: $name"
         }
-        if ($name.EndsWith('.msi')) { Assert-StablePackageSignature $path }
         $evidence
     }
     $receiptEvidence = $files | Where-Object path -ceq 'release-installers.json'

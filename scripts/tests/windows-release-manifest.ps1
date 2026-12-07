@@ -61,6 +61,22 @@ try {
     Assert-Rejected { & $release -Mode Verify -Directory $temp -Channel preview -TrustedSignerSha256 $pin -MinimumSequence 3 } 'rollback'
     Assert-Rejected { & $release -Mode Sign -Directory $temp -Channel preview -SigningCertificate $certificate } 'already exists'
     $msi = Join-Path $temp 'ClassMeshStudent-x64.msi'
+    $packageEvidence = Get-InstallerPackageEvidence $msi 'ClassMeshStudent-x64.msi' {
+        param($InspectedPath)
+        if ($InspectedPath -cne $msi) { throw 'Unexpected package inspection path' }
+        if ($IsWindows) {
+            try {
+                [IO.File]::Open($InspectedPath, 'Open', 'Write', 'ReadWrite').Dispose()
+            } catch {
+                if ($_.Exception.GetBaseException().HResult -ne -2147024864) { throw }
+                return
+            }
+            throw 'Package inspection allowed a competing writer'
+        }
+    }
+    if ($packageEvidence.sha256 -cne (Get-FileHash -LiteralPath $msi).Hash.ToLowerInvariant()) {
+        throw 'Package verification lost the pinned file evidence'
+    }
     [IO.File]::AppendAllText($msi, 'changed')
     Assert-Rejected { & $release -Mode Verify -Directory $temp -Channel preview -TrustedSignerSha256 $pin -MinimumSequence 2 } 'changed'
     $downloadArgs = @{Channel='preview'; TrustedSignerSha256=$pin; MinimumSequence=2}

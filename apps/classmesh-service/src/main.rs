@@ -72,7 +72,7 @@ mod windows_service_app {
     use std::ffi::OsString;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -95,8 +95,8 @@ mod windows_service_app {
     };
     use classmesh_identity_win::{CngMachineKey, DurableMachineIdentity};
     use classmesh_protocol::control_wire::{
-        FileTransferState, FileTransferStatus, InputEvent, StreamReconfigure, SystemAction,
-        TeacherInteractionKind, TeacherInteractionState,
+        FileTransferCancel, FileTransferState, FileTransferStatus, InputEvent, StreamReconfigure,
+        SystemAction, TeacherInteractionKind, TeacherInteractionState,
     };
     use classmesh_protocol::feedback::FeedbackMessage;
     #[cfg(not(feature = "experimental-trusted-policy"))]
@@ -171,6 +171,7 @@ mod windows_service_app {
     const WORKER_PRESENTATION_MULTICAST_RESULT_QUEUE_CAPACITY: usize = 4;
     const WORKER_PRESENTATION_UNICAST_RESULT_QUEUE_CAPACITY: usize = 4;
     const MAX_INPUT_EVENTS_PER_TICK: usize = 64;
+    const FILE_RECEIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
     const MEDIA_RECONFIGURE_RETRY: Duration = Duration::from_millis(250);
     const MAX_MEDIA_RECONFIGURE_ATTEMPTS: u8 = 4;
 
@@ -180,9 +181,9 @@ mod windows_service_app {
         ControlRuntimeState, FileTransferDispatch, FileTransferDispatchChannels,
         FileTransferDispatchOutcome, FileTransferDispatchPayload, FileTransferOutboundPayload,
         FileTransferPullOwner, FocusedMediaDispatchChannels, FocusedMediaFeedback,
-        FocusedMediaReconfigure, FocusedMediaStart, InputAvailability, InputDispatchChannels,
-        MediaStartCommit, PRESENTATION_WORKER_TERMINAL_TIMEOUT, PresentationDispatchChannels,
-        PresentationFeedbackBus, PresentationKeyInstallDispatch,
+        FocusedMediaReconfigure, FocusedMediaStart, InputAvailability, InputDispatch,
+        InputDispatchChannels, MediaStartCommit, PRESENTATION_WORKER_TERMINAL_TIMEOUT,
+        PresentationDispatchChannels, PresentationFeedbackBus, PresentationKeyInstallDispatch,
         PresentationMulticastStartDispatch, PresentationUnicastStartDispatch, SystemActionDispatch,
         SystemActionDispatchChannels, SystemActionDispatchOutcome, TeacherInteractionDispatch,
         TeacherInteractionDispatchChannels, TeacherInteractionDispatchOutcome,
@@ -327,6 +328,33 @@ mod windows_service_app {
                 && self.control_session_id == control_session_id
                 && self.request_id == request_id
                 && self.transfer_id.as_slice() == transfer_id
+        }
+    }
+
+    struct PendingFileReceive {
+        peer: FileTransferPeer,
+        transfer_id: Vec<u8>,
+        route_live: Arc<AtomicBool>,
+        last_progress: Instant,
+    }
+
+    impl PendingFileReceive {
+        fn matches(&self, peer: FileTransferPeer, transfer_id: &[u8]) -> bool {
+            self.peer == peer && self.transfer_id == transfer_id
+        }
+
+        fn is_obsolete(&self, now: Instant) -> bool {
+            !self.route_live.load(Ordering::Acquire)
+                || now.duration_since(self.last_progress) >= FILE_RECEIVE_IDLE_TIMEOUT
+        }
+
+        fn cancel(self, receiver: &mut FileTransferReceiver<WindowsFileTransferInboxSink>) {
+            let _ = receiver.cancel(
+                self.peer,
+                &FileTransferCancel {
+                    transfer_id: self.transfer_id,
+                },
+            );
         }
     }
 
@@ -2282,7 +2310,7 @@ mod windows_service_app {
                 return Ok(());
             }
         };
-        let (input_tx, input_rx) = mpsc::sync_channel::<InputEvent>(INPUT_QUEUE_CAPACITY);
+        let (input_tx, input_rx) = mpsc::sync_channel::<InputDispatch>(INPUT_QUEUE_CAPACITY);
         let (input_cleanup_tx, input_cleanup_rx) =
             mpsc::sync_channel::<()>(INPUT_CLEANUP_QUEUE_CAPACITY);
         let input_availability = Arc::new(AtomicU8::new(InputAvailability::Unavailable as u8));
@@ -2471,6 +2499,7 @@ mod windows_service_app {
         let mut clipboard_correlation = ClipboardReadCorrelation::default();
         let clipboard_clock = Instant::now();
         let mut pending_file_pull: Option<PendingFilePull> = None;
+        let mut pending_file_receive: Option<PendingFileReceive> = None;
         let mut confirmed_presentation_worker_key = None;
         let mut pending_presentation_key_install: Option<PendingPresentationKeyInstall> = None;
         let mut pending_presentation_multicast_start: Option<PendingPresentationMulticastStart> =
@@ -2482,6 +2511,13 @@ mod windows_service_app {
         let mut receiver_telemetry_runtime = ReceiverTelemetryServiceRuntime::default();
         let mut native_receiver_telemetry = ServiceTelemetryReader::new();
         loop {
+            if pending_file_receive
+                .as_ref()
+                .is_some_and(|pending| pending.is_obsolete(Instant::now()))
+                && let Some(pending) = pending_file_receive.take()
+            {
+                pending.cancel(&mut file_receiver);
+            }
             if let Some(pending) = pending_file_pull
                 && !file_pull_owner.is_owner(pending.control_session_id)
             {
@@ -2525,6 +2561,7 @@ mod windows_service_app {
                 };
                 if dispatch.control_session_id == 0
                     || dispatch.request_id == 0
+                    || !dispatch.route_live.load(Ordering::Acquire)
                     || !dispatch.commit.try_commit()
                 {
                     let _ = dispatch
@@ -2682,17 +2719,53 @@ mod windows_service_app {
                         }
                     }
                 };
-                if dispatch.reply_tx.send(outcome).is_err()
-                    && let Some(pending) = take_matching_file_pull(
+                if let FileTransferDispatchOutcome::Status(status) = &outcome {
+                    let matches_pending = pending_file_receive
+                        .as_ref()
+                        .is_some_and(|pending| pending.matches(peer, &transfer_id));
+                    match FileTransferState::try_from(status.state) {
+                        Ok(FileTransferState::Accepted) if !matches_pending => {
+                            pending_file_receive = Some(PendingFileReceive {
+                                peer,
+                                transfer_id: transfer_id.clone(),
+                                route_live: Arc::clone(&dispatch.route_live),
+                                last_progress: Instant::now(),
+                            });
+                        }
+                        Ok(FileTransferState::Progress) => {
+                            if let Some(pending) = pending_file_receive
+                                .as_mut()
+                                .filter(|pending| pending.matches(peer, &transfer_id))
+                            {
+                                pending.last_progress = Instant::now();
+                            }
+                        }
+                        Ok(FileTransferState::Completed | FileTransferState::Cancelled)
+                            if matches_pending =>
+                        {
+                            pending_file_receive = None;
+                        }
+                        _ => {}
+                    }
+                }
+                if dispatch.reply_tx.send(outcome).is_err() {
+                    if let Some(pending) = take_matching_file_pull(
                         &mut pending_file_pull,
                         peer.principal,
                         peer.control_session_id,
                         dispatch.request_id,
                         &transfer_id,
-                    )
-                {
-                    let _ = file_source.cancel(peer, &pending.transfer_id);
-                    let _ = file_pull_owner.release(pending.control_session_id);
+                    ) {
+                        let _ = file_source.cancel(peer, &pending.transfer_id);
+                        let _ = file_pull_owner.release(pending.control_session_id);
+                    }
+                    if pending_file_receive
+                        .as_ref()
+                        .is_some_and(|pending| pending.matches(peer, &transfer_id))
+                        && let Some(pending) = pending_file_receive.take()
+                    {
+                        pending.cancel(&mut file_receiver);
+                    }
                 }
             }
 
@@ -3354,8 +3427,15 @@ mod windows_service_app {
 
             for _ in 0..MAX_INPUT_EVENTS_PER_TICK {
                 match input_rx.try_recv() {
-                    Ok(event) => {
-                        if let Err(error) = workers.send_input(&event) {
+                    Ok(dispatch) => {
+                        if !dispatch.has_live_owner()
+                            || InputAvailability::load(input_availability.as_ref())
+                                != InputAvailability::Ready
+                            || !workers.owns_worker_binding(dispatch.worker)
+                        {
+                            continue;
+                        }
+                        if let Err(error) = workers.send_input(&dispatch.event) {
                             InputAvailability::Unavailable.store(input_availability.as_ref());
                             eprintln!("ClassMesh Service input dispatch failed: {error}");
                             break;
@@ -3391,14 +3471,20 @@ mod windows_service_app {
                 if dispatch.reply_tx.is_closed() {
                     continue;
                 }
-                if dispatch.control_session_id <= focused_media_session_floor {
+                if dispatch.control_session_id <= focused_media_session_floor
+                    || media_owner.load(Ordering::Acquire) != dispatch.control_session_id
+                    || !workers.owns_worker_binding(dispatch.worker)
+                {
                     let _ = dispatch
                         .reply_tx
                         .send(Err("control.media.start_stale".to_owned()));
                     continue;
                 }
-                match workers.send_udp_stream_start(dispatch.start) {
-                    Ok(process_id) if dispatch.commit.try_commit() => {
+                match dispatch
+                    .commit
+                    .dispatch(|| workers.send_udp_stream_start(dispatch.start))
+                {
+                    Some(Ok(process_id)) => {
                         desired_focused_start = Some(dispatch.start);
                         desired_focused_reconfigure = None;
                         desired_focused_control_session_id = Some(dispatch.control_session_id);
@@ -3415,13 +3501,13 @@ mod windows_service_app {
                             "ClassMesh Service started focused UDP media on Worker {process_id}"
                         );
                     }
-                    Ok(_) => {
-                        let _ = workers.clear_focused_profile();
+                    None => {
                         let _ = dispatch
                             .reply_tx
                             .send(Err("control.media.start_cancelled".to_owned()));
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
+                        let _ = workers.clear_focused_profile();
                         eprintln!("ClassMesh Service UDP media start failed: {error}");
                         let _ = dispatch
                             .reply_tx
@@ -4044,6 +4130,35 @@ mod windows_service_app {
             assert!(!pending.matches(PrincipalId([7; 32]), 78, 44, &[9; 16]));
             assert!(!pending.matches(PrincipalId([7; 32]), 77, 45, &[9; 16]));
             assert!(!pending.matches(PrincipalId([7; 32]), 77, 44, &[8; 16]));
+        }
+
+        #[test]
+        fn inbound_receive_cleanup_is_scoped_and_time_bounded() {
+            let peer = FileTransferPeer {
+                principal: PrincipalId([8; 32]),
+                control_session_id: 77,
+            };
+            let route_live = Arc::new(AtomicBool::new(true));
+            let now = Instant::now();
+            let pending = PendingFileReceive {
+                peer,
+                transfer_id: vec![9; 16],
+                route_live: Arc::clone(&route_live),
+                last_progress: now,
+            };
+            assert!(pending.matches(peer, &[9; 16]));
+            assert!(!pending.matches(peer, &[8; 16]));
+            assert!(!pending.matches(
+                FileTransferPeer {
+                    control_session_id: 78,
+                    ..peer
+                },
+                &[9; 16]
+            ));
+            assert!(!pending.is_obsolete(now));
+            assert!(pending.is_obsolete(now + FILE_RECEIVE_IDLE_TIMEOUT));
+            route_live.store(false, Ordering::Release);
+            assert!(pending.is_obsolete(now));
         }
 
         #[test]

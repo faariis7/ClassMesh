@@ -35,6 +35,20 @@ function Get-InstallerProductCode {
     "$($id.Substring(0,8))-$($id.Substring(8,4))-8$($id.Substring(13,3))-a$($id.Substring(17,3))-$($id.Substring(20,12))"
 }
 
+function Get-InstallerPackageEvidence {
+    param([string]$Path, [string]$Name, [scriptblock]$ImageVerification)
+    $lease = if ($null -ne $ImageVerification) {
+        [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    }
+    try {
+        $evidence = Get-MvpFileEvidence $Path $Name
+        if ($null -ne $ImageVerification) { & $ImageVerification $Path }
+        $evidence
+    } finally {
+        if ($null -ne $lease) { $lease.Dispose() }
+    }
+}
+
 function Test-InstalledRolePayload {
     param($Receipt, [ValidateSet('Teacher','Student')][string]$Role, [scriptblock]$ImageVerification)
     $profile = Get-InstallerRoleProfile $Receipt.channel $Role
@@ -50,18 +64,10 @@ function Test-InstalledRolePayload {
         $name = $expected[$key]
         $file = $Receipt.payloads.$key
         $path = Join-Path $root $name
-        $lease = if ($null -ne $ImageVerification) {
-            [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $actual = Get-InstallerPackageEvidence $path $name $ImageVerification
+        if ($file.path -cne $name -or $file.bytes -ne $actual.bytes -or $file.sha256 -cne $actual.sha256) {
+            throw "Installed file differs from release: $name"
         }
-        try {
-            $actual = Get-MvpFileEvidence $path $name
-            if ($file.path -cne $name -or $file.bytes -ne $actual.bytes -or $file.sha256 -cne $actual.sha256) {
-                throw "Installed file differs from release: $name"
-            }
-            if ($null -ne $ImageVerification) { & $ImageVerification $path }
-            Write-Host "installed_file=$name sha256=$($actual.sha256)"
-        } finally {
-            if ($null -ne $lease) { $lease.Dispose() }
-        }
+        Write-Host "installed_file=$name sha256=$($actual.sha256)"
     }
 }

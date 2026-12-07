@@ -43,6 +43,11 @@ impl DispatchCommit {
         true
     }
 
+    #[cfg(windows)]
+    pub(crate) fn dispatch<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        self.try_commit().then(send)
+    }
+
     pub(crate) fn cancel(&self) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
@@ -84,5 +89,12 @@ mod tests {
         assert!(!permit.try_commit());
         assert!(!permit.cancel());
         assert!(permit.is_committed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expired_admission_never_runs_the_worker_send() {
+        let permit = DispatchCommit::pending_until(Instant::now());
+        assert_eq!(permit.dispatch::<()>(|| panic!("expired")), None);
     }
 }
