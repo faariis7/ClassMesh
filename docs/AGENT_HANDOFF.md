@@ -57,6 +57,12 @@ head on Windows, Portable Rust and the security workflows. Ask for a complete
 independent pass against main after reviewing the corrected paths.
 Preview 0.0.3032 belongs to the earlier #819 baseline. [Unified PR](https://github.com/faariis7/ClassMesh/pull/819)
 
+Worker retirement discards the old focused capture and requires a fresh
+authorized start. Input ownership remains fenced while cleanup is applied to
+the original Worker. Inbox idle expiry advances only when more file bytes
+are accepted. See the runtime corrections and current qualification limits
+in [Implementation status](IMPLEMENTATION_STATUS.md).
+
 ## Final Windows integration handoff
 
 Use the advanced qualification procedure for the extended QUIC measurements

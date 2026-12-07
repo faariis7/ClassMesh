@@ -150,7 +150,6 @@ mod windows_service_app {
     const FILE_INBOX_DIRECTORY: &str = "file-inbox";
     const FILE_OUTBOX_DIRECTORY: &str = "file-outbox";
     const INPUT_QUEUE_CAPACITY: usize = 256;
-    const INPUT_CLEANUP_QUEUE_CAPACITY: usize = 1;
     const SYSTEM_ACTION_DISPATCH_QUEUE_CAPACITY: usize = 1;
     const MAX_SYSTEM_ACTIONS_PER_TICK: usize = 1;
     const TEACHER_INTERACTION_DISPATCH_QUEUE_CAPACITY: usize = 1;
@@ -182,8 +181,9 @@ mod windows_service_app {
         FileTransferDispatchOutcome, FileTransferDispatchPayload, FileTransferOutboundPayload,
         FileTransferPullOwner, FocusedMediaDispatchChannels, FocusedMediaFeedback,
         FocusedMediaReconfigure, FocusedMediaStart, InputAvailability, InputDispatch,
-        InputDispatchChannels, MediaStartCommit, PRESENTATION_WORKER_TERMINAL_TIMEOUT,
-        PresentationDispatchChannels, PresentationFeedbackBus, PresentationKeyInstallDispatch,
+        InputDispatchChannels, InputOwnership, MediaStartCommit,
+        PRESENTATION_WORKER_TERMINAL_TIMEOUT, PresentationDispatchChannels,
+        PresentationFeedbackBus, PresentationKeyInstallDispatch,
         PresentationMulticastStartDispatch, PresentationUnicastStartDispatch, SystemActionDispatch,
         SystemActionDispatchChannels, SystemActionDispatchOutcome, TeacherInteractionDispatch,
         TeacherInteractionDispatchChannels, TeacherInteractionDispatchOutcome,
@@ -336,6 +336,7 @@ mod windows_service_app {
         transfer_id: Vec<u8>,
         route_live: Arc<AtomicBool>,
         last_progress: Instant,
+        next_offset: u64,
     }
 
     impl PendingFileReceive {
@@ -346,6 +347,13 @@ mod windows_service_app {
         fn is_obsolete(&self, now: Instant) -> bool {
             !self.route_live.load(Ordering::Acquire)
                 || now.duration_since(self.last_progress) >= FILE_RECEIVE_IDLE_TIMEOUT
+        }
+
+        fn observe_progress(&mut self, next_offset: u64, now: Instant) {
+            if next_offset > self.next_offset {
+                self.last_progress = now;
+                self.next_offset = next_offset;
+            }
         }
 
         fn cancel(self, receiver: &mut FileTransferReceiver<WindowsFileTransferInboxSink>) {
@@ -897,10 +905,6 @@ mod windows_service_app {
                 .as_ref()
                 .ok_or_else(|| "Worker IPC pipe is unavailable for input dispatch".to_owned())?;
             send_input(pipe, event)
-        }
-
-        fn current_process_id(&self) -> Option<u32> {
-            self.process.as_ref().map(SessionProcess::process_id)
         }
 
         /// The Worker is still the OS-observed peer that passed the pipe
@@ -2311,12 +2315,11 @@ mod windows_service_app {
             }
         };
         let (input_tx, input_rx) = mpsc::sync_channel::<InputDispatch>(INPUT_QUEUE_CAPACITY);
-        let (input_cleanup_tx, input_cleanup_rx) =
-            mpsc::sync_channel::<()>(INPUT_CLEANUP_QUEUE_CAPACITY);
+        let input_owner = Arc::new(InputOwnership::default());
         let input_availability = Arc::new(AtomicU8::new(InputAvailability::Unavailable as u8));
         let input_channels = InputDispatchChannels {
             event_tx: input_tx,
-            cleanup_tx: input_cleanup_tx,
+            owner: Arc::clone(&input_owner),
             availability: Arc::clone(&input_availability),
         };
         let (system_action_tx, system_action_rx) =
@@ -2484,14 +2487,13 @@ mod windows_service_app {
         let mut desired_focused_start: Option<ServiceUdpStreamStart> = None;
         let mut desired_focused_reconfigure: Option<StreamReconfigure> = None;
         let mut desired_focused_control_session_id: Option<u64> = None;
-        let mut focused_start_worker_pid: Option<u32> = None;
+        let mut desired_focused_worker: Option<WorkerRouteBinding> = None;
+        let mut desired_focused_epoch: Option<u64> = None;
         let mut focused_reconfigure_worker_pid: Option<u32> = None;
-        let mut focused_profile_clear_pending = false;
+        let mut focused_profile_clear_pending: Option<WorkerRouteBinding> = None;
         let mut focused_media_session_floor = 0_u64;
-        let mut focused_start_attempts = 0_u8;
         let mut focused_reconfigure_attempts = 0_u8;
         let mut focused_clear_attempts = 0_u8;
-        let mut next_media_start_attempt = Instant::now();
         let mut next_media_reconfigure_attempt = Instant::now();
         let mut next_worker_poll = Instant::now();
         let mut pending_teacher_interaction: Option<PendingTeacherInteraction> = None;
@@ -2730,6 +2732,7 @@ mod windows_service_app {
                                 transfer_id: transfer_id.clone(),
                                 route_live: Arc::clone(&dispatch.route_live),
                                 last_progress: Instant::now(),
+                                next_offset: status.next_offset,
                             });
                         }
                         Ok(FileTransferState::Progress) => {
@@ -2737,7 +2740,7 @@ mod windows_service_app {
                                 .as_mut()
                                 .filter(|pending| pending.matches(peer, &transfer_id))
                             {
-                                pending.last_progress = Instant::now();
+                                pending.observe_progress(status.next_offset, Instant::now());
                             }
                         }
                         Ok(FileTransferState::Completed | FileTransferState::Cancelled)
@@ -3415,15 +3418,14 @@ mod windows_service_app {
                 }
             }
 
-            match input_cleanup_rx.try_recv() {
-                Ok(()) => {
-                    if let Err(error) = workers.release_input() {
-                        InputAvailability::Unavailable.store(input_availability.as_ref());
-                        eprintln!("ClassMesh Service input cleanup failed: {error}");
-                    }
+            input_owner.cleanup(|worker| {
+                if workers.owns_worker_binding(worker)
+                    && let Err(error) = workers.release_input()
+                {
+                    InputAvailability::Unavailable.store(input_availability.as_ref());
+                    eprintln!("ClassMesh Service input cleanup failed: {error}");
                 }
-                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {}
-            }
+            });
 
             for _ in 0..MAX_INPUT_EVENTS_PER_TICK {
                 match input_rx.try_recv() {
@@ -3447,24 +3449,24 @@ mod windows_service_app {
             }
 
             let released_floor = released_media_session_floor.load(Ordering::Acquire);
-            if released_floor > focused_media_session_floor {
-                focused_media_session_floor = released_floor;
-                if released_session_invalidates_desired(
-                    released_floor,
-                    desired_focused_control_session_id,
-                ) {
-                    desired_focused_start = None;
-                    desired_focused_reconfigure = None;
-                    desired_focused_control_session_id = None;
-                    focused_start_worker_pid = None;
-                    focused_reconfigure_worker_pid = None;
-                    focused_profile_clear_pending = true;
-                    focused_start_attempts = 0;
-                    focused_clear_attempts = 0;
-                    focused_reconfigure_attempts = 0;
-                    next_media_start_attempt = Instant::now();
-                    next_media_reconfigure_attempt = Instant::now();
-                }
+            focused_media_session_floor = focused_media_session_floor.max(released_floor);
+            if released_session_invalidates_desired(
+                focused_media_session_floor,
+                desired_focused_control_session_id,
+            ) || desired_focused_worker
+                .is_some_and(|worker| !workers.owns_worker_binding(worker))
+                || desired_focused_epoch
+                    .is_some_and(|epoch| epoch != workers.capabilities.media_epoch())
+            {
+                desired_focused_start = None;
+                desired_focused_reconfigure = None;
+                desired_focused_control_session_id = None;
+                focused_profile_clear_pending = desired_focused_worker.take();
+                desired_focused_epoch = None;
+                focused_reconfigure_worker_pid = None;
+                focused_clear_attempts = 0;
+                focused_reconfigure_attempts = 0;
+                next_media_reconfigure_attempt = Instant::now();
             }
 
             while let Ok(dispatch) = media_start_rx.try_recv() {
@@ -3474,6 +3476,9 @@ mod windows_service_app {
                 if dispatch.control_session_id <= focused_media_session_floor
                     || media_owner.load(Ordering::Acquire) != dispatch.control_session_id
                     || !workers.owns_worker_binding(dispatch.worker)
+                    || dispatch.media_epoch != workers.capabilities.media_epoch()
+                    || InputAvailability::load(input_availability.as_ref())
+                        != InputAvailability::Ready
                 {
                     let _ = dispatch
                         .reply_tx
@@ -3488,13 +3493,12 @@ mod windows_service_app {
                         desired_focused_start = Some(dispatch.start);
                         desired_focused_reconfigure = None;
                         desired_focused_control_session_id = Some(dispatch.control_session_id);
-                        focused_start_worker_pid = Some(process_id);
+                        desired_focused_worker = Some(dispatch.worker);
+                        desired_focused_epoch = Some(dispatch.media_epoch);
                         focused_reconfigure_worker_pid = None;
-                        focused_profile_clear_pending = false;
-                        focused_start_attempts = 0;
+                        focused_profile_clear_pending = None;
                         focused_reconfigure_attempts = 0;
                         focused_clear_attempts = 0;
-                        next_media_start_attempt = Instant::now();
                         next_media_reconfigure_attempt = Instant::now();
                         let _ = dispatch.reply_tx.send(Ok(()));
                         eprintln!(
@@ -3507,7 +3511,14 @@ mod windows_service_app {
                             .send(Err("control.media.start_cancelled".to_owned()));
                     }
                     Some(Err(error)) => {
-                        let _ = workers.clear_focused_profile();
+                        desired_focused_start = None;
+                        desired_focused_reconfigure = None;
+                        desired_focused_control_session_id = None;
+                        desired_focused_worker = None;
+                        desired_focused_epoch = None;
+                        focused_profile_clear_pending = Some(dispatch.worker);
+                        focused_clear_attempts = 0;
+                        next_media_reconfigure_attempt = Instant::now();
                         eprintln!("ClassMesh Service UDP media start failed: {error}");
                         let _ = dispatch
                             .reply_tx
@@ -3525,9 +3536,7 @@ mod windows_service_app {
                     continue;
                 }
                 desired_focused_reconfigure = Some(dispatch.reconfigure);
-                desired_focused_control_session_id = Some(dispatch.control_session_id);
                 focused_reconfigure_worker_pid = None;
-                focused_profile_clear_pending = false;
                 focused_reconfigure_attempts = 0;
                 focused_clear_attempts = 0;
                 next_media_reconfigure_attempt = Instant::now();
@@ -3543,8 +3552,8 @@ mod windows_service_app {
                 ) {
                     continue;
                 }
-                let current_worker_pid = workers.current_process_id();
-                if current_worker_pid.is_none() || focused_start_worker_pid != current_worker_pid {
+                if !desired_focused_worker.is_some_and(|worker| workers.owns_worker_binding(worker))
+                {
                     continue;
                 }
                 if let Err(error) = workers.send_media_feedback(&dispatch.feedback) {
@@ -3554,58 +3563,20 @@ mod windows_service_app {
                 }
             }
 
-            let current_worker_pid = workers.current_process_id();
-            if !focused_profile_clear_pending
-                && let Some(start) = desired_focused_start
-                && current_worker_pid.is_some()
-                && focused_start_worker_pid != current_worker_pid
-                && Instant::now() >= next_media_start_attempt
-            {
-                match workers.send_udp_stream_start(start) {
-                    Ok(process_id) => {
-                        focused_start_worker_pid = Some(process_id);
-                        focused_reconfigure_worker_pid = None;
-                        focused_start_attempts = 0;
-                        eprintln!(
-                            "ClassMesh Service restored focused UDP media on Worker {process_id}"
-                        );
-                    }
-                    Err(error) => {
-                        focused_start_attempts = focused_start_attempts.saturating_add(1);
-                        if focused_start_attempts >= MAX_MEDIA_RECONFIGURE_ATTEMPTS {
-                            focused_start_worker_pid = current_worker_pid;
-                            eprintln!(
-                                "ClassMesh Service focused UDP media restore abandoned after {} attempts: {error}",
-                                focused_start_attempts
-                            );
-                        } else {
-                            focused_start_worker_pid = None;
-                            next_media_start_attempt = Instant::now()
-                                .checked_add(MEDIA_RECONFIGURE_RETRY)
-                                .unwrap_or_else(Instant::now);
-                            eprintln!(
-                                "ClassMesh Service will retry focused UDP media restore ({}/{}): {error}",
-                                focused_start_attempts, MAX_MEDIA_RECONFIGURE_ATTEMPTS
-                            );
-                        }
-                    }
-                }
-            }
-
-            if focused_profile_clear_pending {
-                if current_worker_pid.is_none() {
-                    focused_profile_clear_pending = false;
+            if let Some(retired_worker) = focused_profile_clear_pending {
+                if !workers.owns_worker_binding(retired_worker) {
+                    focused_profile_clear_pending = None;
                 } else if Instant::now() >= next_media_reconfigure_attempt {
                     match workers.clear_focused_profile() {
                         Ok(()) => {
-                            focused_profile_clear_pending = false;
+                            focused_profile_clear_pending = None;
                             focused_clear_attempts = 0;
                             eprintln!("ClassMesh Service cleared focused Worker profile");
                         }
                         Err(error) => {
                             focused_clear_attempts = focused_clear_attempts.saturating_add(1);
                             if focused_clear_attempts >= MAX_MEDIA_RECONFIGURE_ATTEMPTS {
-                                focused_profile_clear_pending = false;
+                                focused_profile_clear_pending = None;
                                 eprintln!(
                                     "ClassMesh Service focused media reset abandoned after {} attempts: {error}",
                                     focused_clear_attempts
@@ -3624,11 +3595,11 @@ mod windows_service_app {
                 }
             }
 
-            if !focused_profile_clear_pending
+            if focused_profile_clear_pending.is_none()
                 && let Some(reconfigure) = desired_focused_reconfigure.as_ref()
-                && current_worker_pid.is_some()
-                && focused_start_worker_pid == current_worker_pid
-                && focused_reconfigure_worker_pid != current_worker_pid
+                && let Some(worker) = desired_focused_worker
+                && workers.owns_worker_binding(worker)
+                && focused_reconfigure_worker_pid != Some(worker.process_id)
                 && Instant::now() >= next_media_reconfigure_attempt
             {
                 match workers.send_stream_reconfigure(reconfigure) {
@@ -3643,7 +3614,7 @@ mod windows_service_app {
                         focused_reconfigure_attempts =
                             focused_reconfigure_attempts.saturating_add(1);
                         if focused_reconfigure_attempts >= MAX_MEDIA_RECONFIGURE_ATTEMPTS {
-                            focused_reconfigure_worker_pid = current_worker_pid;
+                            focused_reconfigure_worker_pid = Some(worker.process_id);
                             eprintln!(
                                 "ClassMesh Service focused media reconfigure abandoned after {} attempts: {error}",
                                 focused_reconfigure_attempts
@@ -3830,8 +3801,7 @@ mod windows_service_app {
         released_floor: u64,
         desired_session: Option<u64>,
     ) -> bool {
-        control_session_id <= released_floor
-            || desired_session.is_some_and(|desired| control_session_id < desired)
+        control_session_id <= released_floor || desired_session != Some(control_session_id)
     }
 
     fn focused_feedback_is_stale(
@@ -4145,6 +4115,7 @@ mod windows_service_app {
                 transfer_id: vec![9; 16],
                 route_live: Arc::clone(&route_live),
                 last_progress: now,
+                next_offset: 0,
             };
             assert!(pending.matches(peer, &[9; 16]));
             assert!(!pending.matches(peer, &[8; 16]));
@@ -4157,6 +4128,11 @@ mod windows_service_app {
             ));
             assert!(!pending.is_obsolete(now));
             assert!(pending.is_obsolete(now + FILE_RECEIVE_IDLE_TIMEOUT));
+            let mut pending = pending;
+            pending.observe_progress(0, now + Duration::from_secs(1));
+            assert!(pending.is_obsolete(now + FILE_RECEIVE_IDLE_TIMEOUT));
+            pending.observe_progress(1, now + Duration::from_secs(1));
+            assert!(!pending.is_obsolete(now + FILE_RECEIVE_IDLE_TIMEOUT));
             route_live.store(false, Ordering::Release);
             assert!(pending.is_obsolete(now));
         }
@@ -4910,13 +4886,14 @@ mod windows_service_app {
         fn released_session_floor_rejects_stale_profile_updates() {
             assert!(focused_reconfigure_is_stale(7, 7, None));
             assert!(focused_reconfigure_is_stale(6, 7, None));
-            assert!(!focused_reconfigure_is_stale(8, 7, None));
+            assert!(focused_reconfigure_is_stale(8, 7, None));
         }
 
         #[test]
-        fn newer_desired_session_rejects_older_in_flight_profile() {
+        fn only_the_current_session_can_reconfigure_its_active_profile() {
             assert!(focused_reconfigure_is_stale(8, 7, Some(9)));
-            assert!(!focused_reconfigure_is_stale(9, 7, Some(8)));
+            assert!(focused_reconfigure_is_stale(9, 7, Some(8)));
+            assert!(!focused_reconfigure_is_stale(9, 7, Some(9)));
         }
 
         #[test]

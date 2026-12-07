@@ -184,13 +184,10 @@ fn run_interaction(
             };
             let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(1);
             let teacher_interactions = TeacherInteractionDispatchChannels { tx: dispatch_tx };
-            let input = InputDispatchState {
-                channels: InputDispatchChannels {
-                    event_tx: mpsc::sync_channel(1).0,
-                    cleanup_tx: mpsc::sync_channel(1).0,
-                    availability: Arc::new(AtomicU8::new(InputAvailability::Ready as u8)),
-                },
-                owner: Arc::new(AtomicU64::new(0)),
+            let input = InputDispatchChannels {
+                event_tx: mpsc::sync_channel(1).0,
+                owner: Arc::new(InputOwnership::default()),
+                availability: Arc::new(AtomicU8::new(InputAvailability::Ready as u8)),
             };
             let system_actions = SystemActionDispatchChannels { tx: mpsc::sync_channel(1).0 };
             let clipboard_reads = ClipboardReadDispatchChannels { tx: mpsc::sync_channel(1).0 };
@@ -618,13 +615,10 @@ fn run_media_fixture(kind: MediaOfferKind, reply_case: MediaReplyCase) {
             connect(&client, address, "classmesh.local"), accept(&server)
         ).unwrap();
         let authorization = LiveAuthorizationStore::new(initial.clone());
-        let input = InputDispatchState {
-            channels: InputDispatchChannels {
-                event_tx: mpsc::sync_channel(1).0,
-                cleanup_tx: mpsc::sync_channel(1).0,
-                availability: Arc::new(AtomicU8::new(InputAvailability::Ready as u8)),
-            },
-            owner: Arc::new(AtomicU64::new(0)),
+        let input = InputDispatchChannels {
+            event_tx: mpsc::sync_channel(1).0,
+            owner: Arc::new(InputOwnership::default()),
+            availability: Arc::new(AtomicU8::new(InputAvailability::Ready as u8)),
         };
         let system_actions = SystemActionDispatchChannels { tx: mpsc::sync_channel(1).0 };
         let teacher_interactions = TeacherInteractionDispatchChannels { tx: mpsc::sync_channel(1).0 };

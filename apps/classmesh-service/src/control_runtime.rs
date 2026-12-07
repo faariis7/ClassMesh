@@ -141,7 +141,7 @@ impl InputAvailability {
 #[derive(Debug, Clone)]
 pub(crate) struct InputDispatchChannels {
     pub(crate) event_tx: mpsc::SyncSender<InputDispatch>,
-    pub(crate) cleanup_tx: mpsc::SyncSender<()>,
+    pub(crate) owner: Arc<InputOwnership>,
     pub(crate) availability: Arc<AtomicU8>,
 }
 
@@ -150,13 +150,68 @@ pub(crate) struct InputDispatch {
     pub(crate) event: InputEvent,
     pub(crate) worker: WorkerRouteBinding,
     control_session_id: u64,
-    owner: Arc<AtomicU64>,
+    owner: Arc<InputOwnership>,
 }
 
 impl InputDispatch {
     pub(crate) fn has_live_owner(&self) -> bool {
-        self.control_session_id != 0
-            && self.owner.load(Ordering::Acquire) == self.control_session_id
+        self.owner.0.lock().is_ok_and(|owner| {
+            *owner == InputOwnerState::Active(self.control_session_id, self.worker)
+        })
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum InputOwnerState {
+    #[default]
+    Idle,
+    Active(u64, WorkerRouteBinding),
+    Cleaning(WorkerRouteBinding),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct InputOwnership(Mutex<InputOwnerState>);
+
+impl InputOwnership {
+    fn acquire(&self, session_id: u64, worker: WorkerRouteBinding) -> bool {
+        if session_id == 0 {
+            return false;
+        }
+        let Ok(mut owner) = self.0.lock() else {
+            return false;
+        };
+        if *owner == InputOwnerState::Idle {
+            *owner = InputOwnerState::Active(session_id, worker);
+        }
+        *owner == InputOwnerState::Active(session_id, worker)
+    }
+
+    fn release(&self, session_id: u64) -> bool {
+        let Ok(mut owner) = self.0.lock() else {
+            return false;
+        };
+        if let InputOwnerState::Active(active, worker) = *owner
+            && active == session_id
+        {
+            *owner = InputOwnerState::Cleaning(worker);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn cleanup(&self, release_input: impl FnOnce(WorkerRouteBinding)) {
+        let Some(worker) = self.0.lock().ok().and_then(|owner| match *owner {
+            InputOwnerState::Cleaning(worker) => Some(worker),
+            _ => None,
+        }) else {
+            return;
+        };
+        // Only the Service consumes cleanup. Keep the slot fenced without
+        // holding the ownership mutex across IPC.
+        release_input(worker);
+        if let Ok(mut owner) = self.0.lock() {
+            *owner = InputOwnerState::Idle;
+        }
     }
 }
 
@@ -732,6 +787,7 @@ pub(crate) use crate::dispatch_commit::DispatchCommit as MediaStartCommit;
 pub(crate) struct FocusedMediaStart {
     pub(crate) control_session_id: u64,
     pub(crate) worker: WorkerRouteBinding,
+    pub(crate) media_epoch: u64,
     pub(crate) start: ServiceUdpStreamStart,
     pub(crate) commit: MediaStartCommit,
     pub(crate) reply_tx: oneshot::Sender<Result<(), String>>,
@@ -938,7 +994,7 @@ impl WorkerCapabilityState {
             })
     }
 
-    fn media_epoch(&self) -> u64 {
+    pub(crate) fn media_epoch(&self) -> u64 {
         self.media_epoch.load(Ordering::Acquire)
     }
 
@@ -1105,12 +1161,6 @@ impl WorkerCapabilityState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-}
-
-#[derive(Debug, Clone)]
-struct InputDispatchState {
-    channels: InputDispatchChannels,
-    owner: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1695,10 +1745,6 @@ async fn run_listener(
 
     let authorization = Arc::new(LiveAuthorizationStore::new(state.authorization));
     let session_ids = Arc::new(AtomicU64::new(1));
-    let input = InputDispatchState {
-        channels: input,
-        owner: Arc::new(AtomicU64::new(0)),
-    };
     let presentation = PresentationDispatchState::default();
 
     loop {
@@ -1847,7 +1893,7 @@ async fn run_listener(
 #[derive(Debug, Clone, Copy)]
 struct EstablishedSessionRuntime<'a> {
     authorization: &'a LiveAuthorizationStore,
-    input: &'a InputDispatchState,
+    input: &'a InputDispatchChannels,
     system_actions: &'a SystemActionDispatchChannels,
     teacher_interactions: &'a TeacherInteractionDispatchChannels,
     clipboard_reads: &'a ClipboardReadDispatchChannels,
@@ -1887,7 +1933,7 @@ struct EstablishedSessionResources<'a> {
 impl Drop for EstablishedSessionResources<'_> {
     fn drop(&mut self) {
         self.route_live.store(false, Ordering::Release);
-        let _ = self.runtime.input.release_owner(self.session_id);
+        let _ = self.runtime.input.owner.release(self.session_id);
         let _ = self
             .runtime
             .presentation
@@ -2879,6 +2925,7 @@ async fn run_established_session(
                                         match media.start_tx.try_send(FocusedMediaStart {
                                             control_session_id: session.control_session_id,
                                             worker,
+                                            media_epoch: worker_capabilities.media_epoch(),
                                             start,
                                             commit: commit.clone(),
                                             reply_tx,
@@ -2979,7 +3026,9 @@ async fn run_established_session(
                     connection.close(0_u32.into(), b"receiver feedback unauthorized");
                     return;
                 }
-                if !input.try_acquire_owner(session.control_session_id) {
+                if !admitted_worker
+                    .is_some_and(|worker| input.owner.acquire(session.control_session_id, worker))
+                {
                     eprintln!(
                         "ClassMesh receiver feedback rejected: control.command.controller_busy"
                     );
@@ -3347,7 +3396,7 @@ async fn run_established_session(
                 ) {
                     Ok(PrivilegedControlCommand::PresentationStart(start)) => {
                         let epoch = worker_capabilities.media_epoch();
-                        if InputAvailability::load(input.channels.availability.as_ref())
+                        if InputAvailability::load(input.availability.as_ref())
                             != InputAvailability::Ready
                         {
                             PresentationStatus {
@@ -3984,8 +4033,7 @@ async fn run_established_session(
                 match dispatch_privileged_command(&mut guard, authorization, &envelope, now_unix_ms)
                 {
                     Ok(PrivilegedControlCommand::InputEvent(event)) => {
-                        let availability =
-                            InputAvailability::load(input.channels.availability.as_ref());
+                        let availability = InputAvailability::load(input.availability.as_ref());
                         if availability != InputAvailability::Ready {
                             eprintln!(
                                 "ClassMesh authorized input rejected: {}",
@@ -3998,7 +4046,7 @@ async fn run_established_session(
                             connection.close(0_u32.into(), b"Worker not established");
                             return;
                         };
-                        if !input.try_acquire_owner(session.control_session_id) {
+                        if !input.owner.acquire(session.control_session_id, worker) {
                             eprintln!(
                                 "ClassMesh authorized input rejected: control.command.controller_busy"
                             );
@@ -4011,7 +4059,7 @@ async fn run_established_session(
                             control_session_id: session.control_session_id,
                             owner: Arc::clone(&input.owner),
                         };
-                        match input.channels.event_tx.try_send(dispatch) {
+                        match input.event_tx.try_send(dispatch) {
                             Ok(()) => {}
                             Err(mpsc::TrySendError::Full(_)) => {
                                 eprintln!(
@@ -4061,42 +4109,6 @@ async fn run_established_session(
                 return;
             }
         }
-    }
-}
-
-impl InputDispatchState {
-    fn try_acquire_owner(&self, session_id: u64) -> bool {
-        let current = self.owner.load(Ordering::Acquire);
-        if current == session_id {
-            return true;
-        }
-        current == 0
-            && self
-                .owner
-                .compare_exchange(0, session_id, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-    }
-
-    fn release_owner(&self, session_id: u64) -> bool {
-        if self
-            .owner
-            .compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
-
-        if InputAvailability::load(self.channels.availability.as_ref()) == InputAvailability::Ready
-        {
-            match self.channels.cleanup_tx.try_send(()) {
-                Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
-                Err(mpsc::TrySendError::Disconnected(())) => {
-                    eprintln!("ClassMesh input cleanup skipped: executor channel disconnected");
-                }
-            }
-        }
-
-        true
     }
 }
 
@@ -5834,26 +5846,23 @@ mod tests {
 
     #[test]
     fn input_owner_is_exclusive_and_reusable_after_release() {
-        let (event_tx, _event_rx) = mpsc::sync_channel(1);
-        let (cleanup_tx, cleanup_rx) = mpsc::sync_channel(1);
-        let input = InputDispatchState {
-            channels: InputDispatchChannels {
-                event_tx,
-                cleanup_tx,
-                availability: Arc::new(AtomicU8::new(InputAvailability::Ready as u8)),
-            },
-            owner: Arc::new(AtomicU64::new(0)),
+        let owner = InputOwnership::default();
+        let worker = WorkerRouteBinding {
+            generation: 10,
+            process_id: 53,
+            session_id: 1,
         };
-
-        assert!(input.try_acquire_owner(41));
-        assert!(input.try_acquire_owner(41));
-        assert!(!input.try_acquire_owner(42));
-        assert_eq!(input.owner.load(Ordering::Acquire), 41);
-
-        assert!(input.release_owner(41));
-        assert_eq!(cleanup_rx.try_recv(), Ok(()));
-        assert_eq!(input.owner.load(Ordering::Acquire), 0);
-        assert!(input.try_acquire_owner(42));
+        assert!(owner.acquire(41, worker));
+        assert!(owner.acquire(41, worker));
+        assert!(!owner.acquire(42, worker));
+        assert!(owner.release(41));
+        assert!(!owner.acquire(42, worker));
+        owner.cleanup(|binding| {
+            assert_eq!(binding, worker);
+            assert!(!owner.acquire(42, worker));
+        });
+        assert!(owner.acquire(42, worker));
+        assert!(!owner.release(41));
     }
 
     #[test]
@@ -5883,7 +5892,7 @@ mod tests {
 
     #[test]
     fn queued_input_expires_when_its_control_route_releases_ownership() {
-        let owner = Arc::new(AtomicU64::new(41));
+        let owner = Arc::new(InputOwnership::default());
         let dispatch = InputDispatch {
             event: InputEvent::default(),
             worker: WorkerRouteBinding {
@@ -5894,10 +5903,12 @@ mod tests {
             control_session_id: 41,
             owner: owner.clone(),
         };
+        assert!(owner.acquire(41, dispatch.worker));
         assert!(dispatch.has_live_owner());
-        owner.store(0, Ordering::Release);
+        assert!(owner.release(41));
         assert!(!dispatch.has_live_owner());
-        owner.store(42, Ordering::Release);
+        owner.cleanup(|_| {});
+        assert!(owner.acquire(42, dispatch.worker));
         assert!(!dispatch.has_live_owner());
     }
 
