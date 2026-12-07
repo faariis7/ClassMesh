@@ -39,11 +39,23 @@ Use the single candidate against `main` at
   replies. [Native P6 procedure](COMMERCIAL_NATIVE_COHERENT_REGISTRY_LAB.md)
 
 Release approval remains with the exact-head reviewers and #688 acceptance.
-Azure x64 is offline. The package is unsigned. Protected SCM/IPC and actual
+The Azure VM Agent executed native checks on #819 in x64 Session 0.
+Interactive desktop access remains unavailable. The package is unsigned.
+Protected SCM/IPC and actual
 Teacher–Student actions require the approved images, local enrollment and
 operator window. Physical video/recovery and signed MSI acceptance have
 separate procedures. Keep the previous verified artifact for rollback and
 retain protected state and release floors. [Release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
+## Independent review follow-up — 2026-12-07
+
+The completed corrections bind verifier receipt bytes, fence a queued
+Teacher interaction and clipboard read to the exact admitted Worker,
+enforce consumer admission deadlines and retire only the matching pending
+file pull when reply delivery fails. Keep #819 unified. Verify its updated
+head on Windows, Portable Rust and the security workflows. Ask for a complete
+independent pass against main after reviewing the corrected paths.
+Preview 0.0.3032 belongs to the earlier #819 baseline. [Unified PR](https://github.com/faariis7/ClassMesh/pull/819)
 
 ## Final Windows integration handoff
 

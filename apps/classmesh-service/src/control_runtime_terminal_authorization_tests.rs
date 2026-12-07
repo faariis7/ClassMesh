@@ -226,7 +226,7 @@ fn run_interaction(
                 teacher_interactions: &teacher_interactions, clipboard_reads: &clipboard_reads,
                 file_transfers: &file_transfers, media: &media, presentation_dispatch: &presentation_dispatch,
                 presentation_feedback: &presentation_feedback, worker_capabilities: &worker_capabilities,
-                admitted_worker: Some(1), presentation: &presentation, multicast_interface: None,
+                admitted_worker: worker_capabilities.active_worker(), presentation: &presentation, multicast_interface: None,
             };
             let server_future = serve_fixture(&server_conn, &config, &initial, runtime);
             let concurrent_server_future = async {
@@ -666,7 +666,7 @@ fn run_media_fixture(kind: MediaOfferKind, reply_case: MediaReplyCase) {
             teacher_interactions: &teacher_interactions, clipboard_reads: &clipboard_reads,
             file_transfers: &file_transfers, media: &media, presentation_dispatch: &presentation_dispatch,
             presentation_feedback: &presentation_feedback, worker_capabilities: &worker_capabilities,
-            admitted_worker: Some(1), presentation: &presentation,
+            admitted_worker: worker_capabilities.active_worker(), presentation: &presentation,
             multicast_interface: Some(Ipv4Addr::new(192, 0, 2, 1)),
         };
         let service = serve_fixture(&server_conn, &config, &initial, runtime);

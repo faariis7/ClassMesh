@@ -163,7 +163,7 @@ fn run_case(scenario: Scenario) {
                         teacher_interactions: &teacher_interactions, clipboard_reads: &clipboard_reads,
                         file_transfers: &file_transfers, media: &media, presentation_dispatch: &presentation_dispatch,
                         presentation_feedback: &presentation_feedback, worker_capabilities: &worker_capabilities,
-                        admitted_worker: Some(1), presentation: &presentation, multicast_interface: None,
+                        admitted_worker: worker_capabilities.active_worker(), presentation: &presentation, multicast_interface: None,
                     }
                 ).await;
             };

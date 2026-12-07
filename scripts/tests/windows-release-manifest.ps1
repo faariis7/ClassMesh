@@ -4,6 +4,7 @@ $scripts = Join-Path $PSScriptRoot '..'
 $release = Join-Path $scripts 'windows-release-manifest.ps1'
 . (Join-Path $scripts 'phase13-release-manifest.ps1') -Mode Help 6>$null | Out-Null
 . (Join-Path $scripts 'windows-release-profile.ps1')
+. (Join-Path $scripts 'windows-mvp-common.ps1')
 
 function Assert-Rejected {
     param([scriptblock]$Action, [string]$Match)
@@ -37,6 +38,12 @@ try {
         version = '0.0.2'; release_sequence = 2; source_revision = ('b' * 40)
     }
     $build | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $temp 'release-installers.json')
+    $receiptPath = Join-Path $temp 'release-installers.json'
+    $receiptBytes = [IO.File]::ReadAllBytes($receiptPath)
+    $receiptPin = Get-Sha256Hex $receiptBytes
+    $parsedReceipt = Read-MvpJson $receiptPath -ExpectedSha256 $receiptPin -ExpectedBytes $receiptBytes.Length
+    if ($parsedReceipt.version -cne $build.version) { throw 'Pinned installer receipt parse failed' }
+    Assert-Rejected { Read-MvpJson $receiptPath -ExpectedSha256 $receiptPin -ExpectedBytes ($receiptBytes.Length + 1) } 'MVP JSON file size mismatch'
     $checksums = $InstallerReleaseFiles | ForEach-Object {
         $hash = (Get-FileHash -LiteralPath (Join-Path $temp $_)).Hash.ToLowerInvariant()
         "$hash  $_"

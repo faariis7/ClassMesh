@@ -145,44 +145,7 @@ pub(crate) struct InputDispatchChannels {
     pub(crate) availability: Arc<AtomicU8>,
 }
 
-const SYSTEM_ACTION_PENDING: u8 = 0;
-const SYSTEM_ACTION_COMMITTED: u8 = 1;
-const SYSTEM_ACTION_CANCELLED: u8 = 2;
-
-#[derive(Debug, Clone)]
-pub(crate) struct SystemActionCommit(Arc<AtomicU8>);
-
-impl SystemActionCommit {
-    fn pending() -> Self {
-        Self(Arc::new(AtomicU8::new(SYSTEM_ACTION_PENDING)))
-    }
-
-    pub(crate) fn try_commit(&self) -> bool {
-        self.0
-            .compare_exchange(
-                SYSTEM_ACTION_PENDING,
-                SYSTEM_ACTION_COMMITTED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn cancel(&self) -> bool {
-        self.0
-            .compare_exchange(
-                SYSTEM_ACTION_PENDING,
-                SYSTEM_ACTION_CANCELLED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn is_committed(&self) -> bool {
-        self.0.load(Ordering::Acquire) == SYSTEM_ACTION_COMMITTED
-    }
-}
+pub(crate) use crate::dispatch_commit::DispatchCommit as SystemActionCommit;
 
 #[derive(Debug, PartialEq, Eq)]
 struct CommittedReplyUnknown;
@@ -230,10 +193,10 @@ fn settle_dispatch_reply<T>(
 }
 
 async fn receive_oneshot_dispatch_reply<T>(
-    timeout: Duration,
+    deadline: Instant,
     reply_rx: &mut oneshot::Receiver<T>,
 ) -> DispatchReply<T> {
-    receive_dispatch_reply(tokio::time::Instant::now() + timeout, async {
+    receive_dispatch_reply(tokio::time::Instant::from_std(deadline), async {
         reply_rx.await.ok()
     })
     .await
@@ -268,6 +231,7 @@ pub(crate) struct SystemActionDispatchChannels {
 
 #[derive(Debug)]
 pub(crate) struct TeacherInteractionDispatch {
+    pub(crate) worker: WorkerRouteBinding,
     pub(crate) control_session_id: u64,
     pub(crate) request_id: u64,
     pub(crate) request: TeacherInteractionRequest,
@@ -293,6 +257,7 @@ pub(crate) enum ClipboardReadDispatchOutcome {
 
 #[derive(Debug)]
 pub(crate) struct ClipboardReadDispatch {
+    pub(crate) worker: WorkerRouteBinding,
     pub(crate) control_session_id: u64,
     pub(crate) control_sequence: u64,
     pub(crate) request_id: u64,
@@ -311,7 +276,7 @@ async fn await_clipboard_read_dispatch(
 ) -> Result<ClipboardReadDispatchOutcome, CommittedReplyUnknown> {
     settle_dispatch_reply(
         commit,
-        receive_oneshot_dispatch_reply(CLIPBOARD_READ_REPLY_TIMEOUT, rx).await,
+        receive_oneshot_dispatch_reply(commit.deadline(), rx).await,
         ClipboardReadDispatchOutcome::ReplyDropped,
         ClipboardReadDispatchOutcome::TimedOut,
         ClipboardReadDispatchOutcome::Cancelled,
@@ -517,7 +482,7 @@ async fn await_file_transfer_dispatch(
 ) -> Result<FileTransferDispatchOutcome, CommittedReplyUnknown> {
     settle_dispatch_reply(
         commit,
-        receive_oneshot_dispatch_reply(FILE_TRANSFER_REPLY_TIMEOUT, reply_rx).await,
+        receive_oneshot_dispatch_reply(commit.deadline(), reply_rx).await,
         FileTransferDispatchOutcome::ReplyDropped,
         FileTransferDispatchOutcome::TimedOut,
         FileTransferDispatchOutcome::Cancelled,
@@ -726,7 +691,7 @@ async fn await_system_action_dispatch(
 ) -> Result<SystemActionDispatchOutcome, CommittedReplyUnknown> {
     settle_dispatch_reply(
         commit,
-        receive_oneshot_dispatch_reply(SYSTEM_ACTION_REPLY_TIMEOUT, reply_rx).await,
+        receive_oneshot_dispatch_reply(commit.deadline(), reply_rx).await,
         SystemActionDispatchOutcome::ReplyDropped,
         SystemActionDispatchOutcome::TimedOut,
         SystemActionDispatchOutcome::Cancelled,
@@ -745,44 +710,7 @@ pub(crate) struct FocusedMediaFeedback {
     pub(crate) feedback: FeedbackMessage,
 }
 
-const MEDIA_START_PENDING: u8 = 0;
-const MEDIA_START_COMMITTED: u8 = 1;
-const MEDIA_START_CANCELLED: u8 = 2;
-
-#[derive(Debug, Clone)]
-pub(crate) struct MediaStartCommit(Arc<AtomicU8>);
-
-impl MediaStartCommit {
-    pub(crate) fn pending() -> Self {
-        Self(Arc::new(AtomicU8::new(MEDIA_START_PENDING)))
-    }
-
-    pub(crate) fn try_commit(&self) -> bool {
-        self.0
-            .compare_exchange(
-                MEDIA_START_PENDING,
-                MEDIA_START_COMMITTED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn cancel(&self) -> bool {
-        self.0
-            .compare_exchange(
-                MEDIA_START_PENDING,
-                MEDIA_START_CANCELLED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn is_committed(&self) -> bool {
-        self.0.load(Ordering::Acquire) == MEDIA_START_COMMITTED
-    }
-}
+pub(crate) use crate::dispatch_commit::DispatchCommit as MediaStartCommit;
 
 #[derive(Debug)]
 pub(crate) struct FocusedMediaStart {
@@ -957,6 +885,21 @@ struct WorkerCapabilitySnapshot {
     flags: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkerRouteBinding {
+    pub(crate) generation: u64,
+    pub(crate) process_id: u32,
+    pub(crate) session_id: u32,
+}
+
+impl WorkerRouteBinding {
+    pub(crate) fn matches(self, generation: u64, process_id: u32, session_id: u32) -> bool {
+        self.generation == generation
+            && self.process_id == process_id
+            && self.session_id == session_id
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct WorkerCapabilityState {
     snapshot: Mutex<WorkerCapabilitySnapshot>,
@@ -968,9 +911,14 @@ const WORKER_CAP_H264_HARDWARE_ENCODE: u8 = 1 << 1;
 const WORKER_CAP_TELEMETRY_GRANT_V11: u8 = 1 << 2;
 
 impl WorkerCapabilityState {
-    fn generation(&self) -> Option<u64> {
+    fn active_worker(&self) -> Option<WorkerRouteBinding> {
         let snapshot = self.lock_snapshot();
-        (snapshot.generation != 0).then_some(snapshot.generation)
+        (snapshot.generation != 0 && snapshot.process_id != 0 && snapshot.session_id != 0)
+            .then_some(WorkerRouteBinding {
+                generation: snapshot.generation,
+                process_id: snapshot.process_id,
+                session_id: snapshot.session_id,
+            })
     }
 
     fn media_epoch(&self) -> u64 {
@@ -981,8 +929,12 @@ impl WorkerCapabilityState {
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn teacher_route_retired(&self, worker: Option<u64>, epoch: Option<u64>) -> bool {
-        worker.is_some_and(|expected| self.generation() != Some(expected))
+    fn teacher_route_retired(
+        &self,
+        worker: Option<WorkerRouteBinding>,
+        epoch: Option<u64>,
+    ) -> bool {
+        worker.is_some_and(|expected| self.active_worker() != Some(expected))
             || epoch.is_some_and(|expected| self.media_epoch() != expected)
     }
 
@@ -1769,7 +1721,7 @@ async fn run_listener(
                     };
 
                     let session_id = next_session_id(&session_ids);
-                    let admitted_worker = worker_capabilities.generation();
+                    let admitted_worker = worker_capabilities.active_worker();
                     let hello_config = ServerHelloConfig {
                         local_version: PROTOCOL_VERSION,
                         local_capabilities: service_hello_capabilities(
@@ -1829,7 +1781,7 @@ async fn run_listener(
                                 return;
                             }
                             if session.negotiated.role == classmesh_protocol::ControlRole::Teacher
-                                && admitted_worker != worker_capabilities.generation() {
+                                && admitted_worker != worker_capabilities.active_worker() {
                                 connection.close(SERVICE_RECONNECT_CODE.into(), b"Student Worker changed during Hello");
                                 return;
                             }
@@ -1887,7 +1839,7 @@ struct EstablishedSessionRuntime<'a> {
     presentation_dispatch: &'a PresentationDispatchChannels,
     presentation_feedback: &'a PresentationFeedbackBus,
     worker_capabilities: &'a WorkerCapabilityState,
-    admitted_worker: Option<u64>,
+    admitted_worker: Option<WorkerRouteBinding>,
     presentation: &'a PresentationDispatchState,
     multicast_interface: Option<Ipv4Addr>,
 }
@@ -1955,7 +1907,7 @@ impl PendingMediaStart {
         commit: MediaStartCommit,
         reply_rx: oneshot::Receiver<Result<(), String>>,
     ) -> Self {
-        let deadline = tokio::time::Instant::now() + MEDIA_START_ADMISSION_TIMEOUT;
+        let deadline = tokio::time::Instant::from_std(commit.deadline());
         let completion_deadline = deadline
             + DEFAULT_HEARTBEAT_INTERVAL
             + if key_binding.is_some() {
@@ -2749,7 +2701,9 @@ async fn run_established_session(
                                                         teacher_source,
                                                     };
                                                     let (reply_tx, reply_rx) = oneshot::channel();
-                                                    let commit = MediaStartCommit::pending();
+                                                    let commit = MediaStartCommit::pending(
+                                                        MEDIA_START_ADMISSION_TIMEOUT,
+                                                    );
                                                     match presentation_dispatch
                                                         .multicast_start_tx
                                                         .try_send(
@@ -2800,7 +2754,9 @@ async fn run_established_session(
                                                 teacher_source: connection.remote_address().ip(),
                                             };
                                             let (reply_tx, reply_rx) = oneshot::channel();
-                                            let commit = MediaStartCommit::pending();
+                                            let commit = MediaStartCommit::pending(
+                                                MEDIA_START_ADMISSION_TIMEOUT,
+                                            );
                                             match presentation_dispatch.unicast_start_tx.try_send(
                                                 PresentationUnicastStartDispatch {
                                                     start,
@@ -2892,7 +2848,9 @@ async fn run_established_session(
                                             bitrate_kbps: validated.profile.bitrate_kbps,
                                         };
                                         let (reply_tx, reply_rx) = oneshot::channel();
-                                        let commit = MediaStartCommit::pending();
+                                        let commit = MediaStartCommit::pending(
+                                            MEDIA_START_ADMISSION_TIMEOUT,
+                                        );
                                         match media.start_tx.try_send(FocusedMediaStart {
                                             control_session_id: session.control_session_id,
                                             start,
@@ -3486,7 +3444,7 @@ async fn run_established_session(
 
                 let wire_action = action.action();
                 let request_id = envelope.request_id;
-                let commit = SystemActionCommit::pending();
+                let commit = SystemActionCommit::pending(SYSTEM_ACTION_REPLY_TIMEOUT);
                 let (reply_tx, mut reply_rx) = oneshot::channel();
                 let dispatch = SystemActionDispatch {
                     request_id,
@@ -3596,10 +3554,21 @@ async fn run_established_session(
                     }
                 }
                 let request_id = envelope.request_id;
-                let commit = SystemActionCommit::pending();
+                let admitted_at = Instant::now();
+                let commit = SystemActionCommit::pending_until(
+                    admitted_at + TEACHER_INTERACTION_REPLY_TIMEOUT,
+                );
                 let (reply_tx, reply_rx) =
                     tokio_mpsc::channel(TEACHER_INTERACTION_PROGRESS_CAPACITY);
+                let Some(worker) = admitted_worker else {
+                    connection.close(
+                        SERVICE_RECONNECT_CODE.into(),
+                        b"no authenticated Worker on this route",
+                    );
+                    return;
+                };
                 let dispatch = TeacherInteractionDispatch {
+                    worker,
                     control_session_id: session.control_session_id,
                     request_id,
                     request,
@@ -3612,13 +3581,15 @@ async fn run_established_session(
                 } else {
                     match teacher_interactions.tx.try_send(dispatch) {
                         Ok(()) => {
-                            let admitted_at = tokio::time::Instant::now();
                             pending_teacher_reply = Some(PendingTeacherReply {
                                 request_id,
                                 kind,
-                                deadline: admitted_at + TEACHER_INTERACTION_REPLY_TIMEOUT,
-                                completion_deadline: admitted_at
-                                    + TEACHER_INTERACTION_COMPLETION_WAIT,
+                                deadline: tokio::time::Instant::from_std(
+                                    admitted_at + TEACHER_INTERACTION_REPLY_TIMEOUT,
+                                ),
+                                completion_deadline: tokio::time::Instant::from_std(
+                                    admitted_at + TEACHER_INTERACTION_COMPLETION_WAIT,
+                                ),
                                 reply_rx,
                                 initial_commit: Some(commit),
                             });
@@ -3771,7 +3742,7 @@ async fn run_established_session(
 
                 let transfer_id = payload.transfer_id().to_vec();
                 let request_id = envelope.request_id;
-                let commit = SystemActionCommit::pending();
+                let commit = SystemActionCommit::pending(FILE_TRANSFER_REPLY_TIMEOUT);
                 let (reply_tx, mut reply_rx) = oneshot::channel();
                 let dispatch = FileTransferDispatch {
                     principal_id: peer.identity.principal_id(),
@@ -3876,9 +3847,17 @@ async fn run_established_session(
                     }
                 };
                 let request_id = token.request_id();
-                let commit = SystemActionCommit::pending();
+                let commit = SystemActionCommit::pending(CLIPBOARD_READ_REPLY_TIMEOUT);
                 let (reply_tx, mut reply_rx) = oneshot::channel();
+                let Some(worker) = admitted_worker else {
+                    connection.close(
+                        SERVICE_RECONNECT_CODE.into(),
+                        b"no authenticated Worker on this route",
+                    );
+                    return;
+                };
                 let dispatch = ClipboardReadDispatch {
+                    worker,
                     control_session_id: session.control_session_id,
                     control_sequence: envelope.sequence,
                     request_id,
@@ -4341,14 +4320,14 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let committed = || {
-                let commit = SystemActionCommit::pending();
+            let committed = |timeout| {
+                let commit = SystemActionCommit::pending(timeout);
                 assert!(commit.try_commit());
                 commit
             };
-            let system_commit = committed();
-            let clipboard_commit = committed();
-            let file_commit = committed();
+            let system_commit = committed(SYSTEM_ACTION_REPLY_TIMEOUT);
+            let clipboard_commit = committed(CLIPBOARD_READ_REPLY_TIMEOUT);
+            let file_commit = committed(FILE_TRANSFER_REPLY_TIMEOUT);
             let (system_tx, mut system_rx) = oneshot::channel();
             let (clipboard_tx, mut clipboard_rx) = oneshot::channel();
             let (file_tx, mut file_rx) = oneshot::channel();
@@ -4389,7 +4368,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let pending = SystemActionCommit::pending();
+            let pending = SystemActionCommit::pending(SYSTEM_ACTION_REPLY_TIMEOUT);
             let (tx, mut rx) = oneshot::channel();
             drop(tx);
             assert_eq!(
@@ -4398,7 +4377,7 @@ mod tests {
             );
             assert!(!pending.try_commit());
 
-            let committed = SystemActionCommit::pending();
+            let committed = SystemActionCommit::pending(SYSTEM_ACTION_REPLY_TIMEOUT);
             assert!(committed.try_commit());
             let (tx, mut rx) = oneshot::channel();
             drop(tx);
@@ -4672,11 +4651,11 @@ mod tests {
 
     #[test]
     fn system_action_commit_prevents_late_execution_after_cancellation() {
-        let commit = SystemActionCommit::pending();
+        let commit = SystemActionCommit::pending(SYSTEM_ACTION_REPLY_TIMEOUT);
         assert!(commit.cancel());
         assert!(!commit.try_commit());
 
-        let committed = SystemActionCommit::pending();
+        let committed = SystemActionCommit::pending(SYSTEM_ACTION_REPLY_TIMEOUT);
         assert!(committed.try_commit());
         assert!(committed.is_committed());
         assert!(!committed.cancel());
@@ -5260,7 +5239,7 @@ mod tests {
 
     #[test]
     fn presentation_start_uncommitted_timeout_cancels_late_worker_commit() {
-        let commit = MediaStartCommit::pending();
+        let commit = MediaStartCommit::pending(MEDIA_START_ADMISSION_TIMEOUT);
         let (_reply_tx, reply_rx) = oneshot::channel();
         let mut pending = pending_presentation_fixture(commit.clone(), reply_rx);
         assert!(
@@ -5280,7 +5259,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let commit = MediaStartCommit::pending();
+            let commit = MediaStartCommit::pending(MEDIA_START_ADMISSION_TIMEOUT);
             let (reply_tx, reply_rx) = oneshot::channel();
             assert!(commit.try_commit());
             let mut pending = Some(pending_presentation_fixture(commit, reply_rx));
@@ -5298,12 +5277,12 @@ mod tests {
 
     #[test]
     fn focused_media_start_commit_is_single_winner() {
-        let cancelled = MediaStartCommit::pending();
+        let cancelled = MediaStartCommit::pending(MEDIA_START_ADMISSION_TIMEOUT);
         assert!(cancelled.cancel());
         assert!(!cancelled.try_commit());
         assert!(!cancelled.is_committed());
 
-        let committed = MediaStartCommit::pending();
+        let committed = MediaStartCommit::pending(MEDIA_START_ADMISSION_TIMEOUT);
         assert!(committed.try_commit());
         assert!(committed.is_committed());
         assert!(!committed.cancel());
@@ -5842,7 +5821,7 @@ mod tests {
     fn teacher_route_retires_on_worker_replacement_or_media_suspension_only_when_bound() {
         let state = WorkerCapabilityState::default();
         state.activate(10, 53, 1);
-        let worker = state.generation();
+        let worker = state.active_worker();
         let epoch = state.media_epoch();
         assert!(!state.teacher_route_retired(worker, Some(epoch)));
         state.retire_media();
@@ -5850,6 +5829,17 @@ mod tests {
         assert!(!state.teacher_route_retired(worker, None));
         state.activate(11, 53, 1);
         assert!(state.teacher_route_retired(worker, None));
+    }
+
+    #[test]
+    fn dispatch_binding_requires_the_exact_local_worker() {
+        let state = WorkerCapabilityState::default();
+        state.activate(10, 53, 1);
+        let binding = state.active_worker().unwrap();
+        assert!(binding.matches(10, 53, 1));
+        assert!(!binding.matches(11, 53, 1));
+        assert!(!binding.matches(10, 54, 1));
+        assert!(!binding.matches(10, 53, 2));
     }
 
     #[test]

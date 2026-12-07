@@ -1,15 +1,45 @@
 """Regression fixtures for the same-job release kit receipt."""
 import json
+import hashlib
+import io
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import windows_release_kit as kit
 
 
 class KitReceiptTests(unittest.TestCase):
+    def test_receipt_pin_and_parser_share_one_bounded_read(self):
+        context = {"source_revision": "a" * 40, "ci_run_id": "42", "ci_run_attempt": "1"}
+        data = json.dumps({"schema_version": 1, "production_qualified": False, "ci_job": "windows",
+                           **context, "files_sha256": {}}).encode()
+        pin = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as temp:
+            receipt = Path(temp) / kit.RECEIPT
+            receipt.write_bytes(data)
+            arguments = ["kit", "verify", "--directory", temp, "--source-revision",
+                         context["source_revision"], "--ci-run-id", "42", "--ci-run-attempt", "1",
+                         "--expected-receipt-sha256", pin]
+            open_path = Path.open
+            receipt_reads = []
+
+            def track_open(path, *args, **kwargs):
+                if path == receipt:
+                    receipt_reads.append(args)
+                return open_path(path, *args, **kwargs)
+
+            output = io.StringIO()
+            with patch.object(sys, "argv", arguments), patch.object(kit, "check_parts", return_value={}), \
+                    patch.object(Path, "open", track_open), redirect_stdout(output):
+                kit.main()
+            self.assertEqual(receipt_reads, [("rb",)])
+            self.assertIn(f"release_kit_receipt_sha256={pin}", output.getvalue())
+
     def test_operator_guides_have_offline_or_immutable_source_links(self):
         source = Path(__file__).resolve().parents[2]
         revision = "a" * 40

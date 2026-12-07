@@ -84,12 +84,16 @@ def sha_file(path):
         return sha_stream(stream)
 
 
-def load_json(path):
+def read_json_bytes(path):
     with path.open("rb") as stream:
         data = stream.read(MAX_JSON + 1)
     if len(data) > MAX_JSON:
         raise ValueError(f"Oversized JSON record: {path.name}")
-    return json.loads(data.decode("utf-8-sig"))
+    return data
+
+
+def load_json(path):
+    return json.loads(read_json_bytes(path).decode("utf-8-sig"))
 
 
 def inventory(root, exclude=()):
@@ -300,8 +304,11 @@ def main():
         if args.mode == "stage-guides":
             stage_release_guides(args.operator_source, root, args.source_revision, args.guide_layout)
             return
-        if args.mode == "verify" and args.expected_receipt_sha256 != sha_file(receipt):
-            raise ValueError("Release kit receipt differs from the trusted SHA-256 pin")
+        if args.mode == "verify":
+            receipt_bytes = read_json_bytes(receipt)
+            receipt_digest = hashlib.sha256(receipt_bytes).hexdigest()
+            if args.expected_receipt_sha256 != receipt_digest:
+                raise ValueError("Release kit receipt differs from the trusted SHA-256 pin")
         if args.mode == "stage" and args.operator_source is not None:
             stage_release_guides(args.operator_source, root, args.source_revision, "operator")
         files = inventory(root, {RECEIPT})
@@ -309,12 +316,13 @@ def main():
         expected = {"schema_version": 1, "production_qualified": False, "ci_job": "windows",
                     **context, **release, "files_sha256": files}
         if args.mode == "stage":
-            with receipt.open("x", encoding="utf-8", newline="\n") as out:
-                json.dump(expected, out, indent=2, sort_keys=True)
-                out.write("\n")
-        elif load_json(receipt) != expected:
+            receipt_bytes = (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            with receipt.open("xb") as out:
+                out.write(receipt_bytes)
+            receipt_digest = hashlib.sha256(receipt_bytes).hexdigest()
+        elif json.loads(receipt_bytes.decode("utf-8-sig")) != expected:
             raise ValueError("Release kit inventory or provenance changed")
-        print(f"release_kit_receipt_sha256={sha_file(receipt)}")
+        print(f"release_kit_receipt_sha256={receipt_digest}")
         print(f"release_kit_verified=true files={len(files)} source={args.source_revision}")
     except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile) as error:
         parser.exit(1, f"Release kit rejected: {error}\n")

@@ -8,9 +8,10 @@ diagnostics tests at `0559455700196bdc54922be764b4539337ee18dc`.
 [Candidate handoff](AGENT_HANDOFF.md)
 
 VM1 ARM64 can qualify native Service tests, synthetic protected storage and
-ordinary Preview startup. The Azure lab is the native x64 guest for clean
-MSI and interactive qualification when access is restored within the
-existing operator budget. Reserve the physical lab for real presentation,
+ordinary Preview startup. Azure VM Agent has run native x64 helper tests in
+Session 0. Use the Azure lab for clean x64 MSI and interactive qualification
+once the verified kit and authorized interactive access are available.
+Reserve the physical lab for real presentation,
 focused monitoring, recovery and network acceptance. Keep #688 open for
 approved protected and signed images, exact Service/Worker IPC and an actual
 ordinary-account Teacher and Student acknowledgment. [Azure procedure](WINDOWS_AZURE_EVALUATION.md)

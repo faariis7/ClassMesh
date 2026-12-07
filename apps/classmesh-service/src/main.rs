@@ -48,6 +48,8 @@ fn stop_requires_orphan_cleanup(current_session: Option<u32>) -> bool {
 
 #[cfg(windows)]
 mod control_runtime;
+#[cfg(any(windows, test))]
+mod dispatch_commit;
 #[cfg(windows)]
 pub mod file_transfer_storage;
 #[cfg(windows)]
@@ -184,7 +186,7 @@ mod windows_service_app {
         PresentationMulticastStartDispatch, PresentationUnicastStartDispatch, SystemActionDispatch,
         SystemActionDispatchChannels, SystemActionDispatchOutcome, TeacherInteractionDispatch,
         TeacherInteractionDispatchChannels, TeacherInteractionDispatchOutcome,
-        WorkerCapabilityState,
+        WorkerCapabilityState, WorkerRouteBinding,
     };
     use crate::file_transfer_storage::{
         WindowsFileTransferInboxSink, WindowsFileTransferOutboxSource,
@@ -326,6 +328,19 @@ mod windows_service_app {
                 && self.request_id == request_id
                 && self.transfer_id.as_slice() == transfer_id
         }
+    }
+
+    fn take_matching_file_pull(
+        slot: &mut Option<PendingFilePull>,
+        principal_id: PrincipalId,
+        control_session_id: u64,
+        request_id: u64,
+        transfer_id: &[u8],
+    ) -> Option<PendingFilePull> {
+        slot.filter(|pending| {
+            pending.matches(principal_id, control_session_id, request_id, transfer_id)
+        })?;
+        slot.take()
     }
 
     #[derive(Debug)]
@@ -881,6 +896,17 @@ mod windows_service_app {
                 session_id,
                 worker_generation: self.generation,
             })
+        }
+
+        fn owns_worker_binding(&self, binding: WorkerRouteBinding) -> bool {
+            self.current_authenticated_receiver_worker()
+                .is_some_and(|worker| {
+                    binding.matches(
+                        worker.worker_generation,
+                        worker.process_id,
+                        worker.session_id,
+                    )
+                })
         }
 
         /// Optional authenticated v11 grant, sent once after correlated
@@ -2656,7 +2682,18 @@ mod windows_service_app {
                         }
                     }
                 };
-                let _ = dispatch.reply_tx.send(outcome);
+                if dispatch.reply_tx.send(outcome).is_err()
+                    && let Some(pending) = take_matching_file_pull(
+                        &mut pending_file_pull,
+                        peer.principal,
+                        peer.control_session_id,
+                        dispatch.request_id,
+                        &transfer_id,
+                    )
+                {
+                    let _ = file_source.cancel(peer, &pending.transfer_id);
+                    let _ = file_pull_owner.release(pending.control_session_id);
+                }
             }
 
             if let Some(pending) = pending_clipboard_read.as_ref() {
@@ -2713,7 +2750,6 @@ mod windows_service_app {
                 if dispatch.control_session_id == 0
                     || dispatch.control_sequence == 0
                     || dispatch.request_id == 0
-                    || !dispatch.commit.try_commit()
                 {
                     let _ = dispatch
                         .reply_tx
@@ -2726,16 +2762,22 @@ mod windows_service_app {
                         .send(ClipboardReadDispatchOutcome::Backpressure);
                     continue;
                 }
-                let Some(process) = workers.process.as_ref() else {
+                if !workers.owns_worker_binding(dispatch.worker) {
                     let _ = dispatch
                         .reply_tx
                         .send(ClipboardReadDispatchOutcome::WorkerUnavailable);
                     continue;
-                };
+                }
+                if !dispatch.commit.try_commit() {
+                    let _ = dispatch
+                        .reply_tx
+                        .send(ClipboardReadDispatchOutcome::Cancelled);
+                    continue;
+                }
                 let worker = ClipboardWorkerBinding {
-                    process_id: process.process_id(),
-                    session_id: process.session_id(),
-                    generation: workers.generation,
+                    process_id: dispatch.worker.process_id,
+                    session_id: dispatch.worker.session_id,
+                    generation: dispatch.worker.generation,
                 };
                 let binding = ClipboardReadBinding {
                     control_session_id: dispatch.control_session_id,
@@ -2805,16 +2847,14 @@ mod windows_service_app {
                         continue;
                     }
                 };
-                if dispatch.control_session_id == 0
-                    || dispatch.request_id == 0
-                    || !dispatch.commit.try_commit()
-                {
+                if dispatch.control_session_id == 0 || dispatch.request_id == 0 {
                     let _ = dispatch
                         .reply_tx
                         .try_send(TeacherInteractionDispatchOutcome::Cancelled);
                     continue;
                 }
                 if InputAvailability::load(input_availability.as_ref()) != InputAvailability::Ready
+                    || !workers.owns_worker_binding(dispatch.worker)
                 {
                     let _ = dispatch
                         .reply_tx
@@ -2825,6 +2865,12 @@ mod windows_service_app {
                     let _ = dispatch
                         .reply_tx
                         .try_send(TeacherInteractionDispatchOutcome::Backpressure);
+                    continue;
+                }
+                if !dispatch.commit.try_commit() {
+                    let _ = dispatch
+                        .reply_tx
+                        .try_send(TeacherInteractionDispatchOutcome::Cancelled);
                     continue;
                 }
                 let request = ServiceTeacherInteractionRequest {
@@ -4001,6 +4047,27 @@ mod windows_service_app {
         }
 
         #[test]
+        fn undeliverable_file_pull_retires_only_its_own_source() {
+            let pending = PendingFilePull {
+                principal_id: PrincipalId([7; 32]),
+                control_session_id: 77,
+                request_id: 44,
+                transfer_id: [9; 16],
+            };
+            let mut slot = Some(pending);
+            assert!(
+                take_matching_file_pull(&mut slot, pending.principal_id, 77, 43, &[9; 16])
+                    .is_none()
+            );
+            assert_eq!(slot, Some(pending));
+            assert_eq!(
+                take_matching_file_pull(&mut slot, pending.principal_id, 77, 44, &[9; 16]),
+                Some(pending)
+            );
+            assert!(slot.is_none());
+        }
+
+        #[test]
         fn pending_clipboard_read_requires_exact_worker_sequence_and_session() {
             use classmesh_windows_runtime::ipc::ClipboardReadFailureReason;
             let (tx, _rx) = tokio::sync::oneshot::channel();
@@ -4501,7 +4568,7 @@ mod windows_service_app {
 
         #[test]
         fn presentation_dispatch_rejects_abandoned_queued_and_overlapping_starts() {
-            let commit = MediaStartCommit::pending();
+            let commit = MediaStartCommit::pending(Duration::from_secs(1));
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             assert_eq!(
                 admit_presentation_start(true, &commit, &reply_tx),

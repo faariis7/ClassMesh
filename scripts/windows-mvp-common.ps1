@@ -46,13 +46,16 @@ function Get-MvpFileEvidence {
 }
 
 function Read-MvpJson {
-    param([string]$Path, [string]$ExpectedSha256)
+    param([string]$Path, [string]$ExpectedSha256, [long]$ExpectedBytes)
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
         $item.Length -le 0 -or $item.Length -gt 65536) { throw "Invalid MVP JSON file size/type: $Path" }
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($item.FullName))
     try { $bytes = $reader.ReadBytes(65537) } finally { $reader.Dispose() }
     if ($bytes.Length -eq 0 -or $bytes.Length -gt 65536) { throw "Invalid MVP JSON file size: $Path" }
+    if ($PSBoundParameters.ContainsKey('ExpectedBytes') -and $bytes.Length -ne $ExpectedBytes) {
+        throw "MVP JSON file size mismatch: $Path"
+    }
     if ($PSBoundParameters.ContainsKey('ExpectedSha256')) {
         if ($ExpectedSha256 -notmatch '^[0-9a-f]{64}$') { throw 'An independently trusted MVP index SHA256 is required' }
         $sha = [Security.Cryptography.SHA256]::Create()

@@ -1,3 +1,20 @@
+## Final integration corrections — 2026-12-07
+
+The #819 qualification baseline `43b4117019b365a2f037ed736a5e616d0e258114`
+produced unsigned Preview 0.0.3032. The kit verifier checked 51 files and six
+SBOMs. The hosted Windows installer matrix passed 14 lifecycle outcomes and
+four safety refusals. VM1 ARM64 and Azure Session 0 evidence covers native
+fixtures and helpers. Installed protected runtime, interactive x64 and
+physical acceptance remain open.
+
+The follow-up binds archived receipts to the exact bytes verified, enforces
+absolute admission deadlines at the Service consumer, fences queued Teacher
+interaction and clipboard metadata to their authenticated Worker, and
+releases the matching file source when its reply cannot be delivered. macOS
+workspace tests and Clippy, the Windows x64 Service cross-check and release
+verifier regressions passed. This source needs its own hosted CI, Preview
+and independent re-review. [Unified PR](https://github.com/faariis7/ClassMesh/pull/819)
+
 ## Verified Preview checkpoint — 2026-12-07
 
 [#818](https://github.com/faariis7/ClassMesh/pull/818) at

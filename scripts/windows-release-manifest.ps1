@@ -67,19 +67,24 @@ function Read-InstallerSignedManifest {
 
 function Test-InstallerReleaseFiles {
     param([string]$Root, $Record)
+    $receipt = $null
     foreach ($file in $Record.files) {
         $path = Join-Path $Root $file.path
+        if ($file.path -ceq 'release-installers.json') {
+            $receipt = Read-MvpJson $path -ExpectedSha256 $file.sha256 -ExpectedBytes $file.bytes
+            continue
+        }
         $actual = Get-MvpFileEvidence $path $file.path
         if ($actual.bytes -ne $file.bytes -or $actual.sha256 -cne $file.sha256) {
             throw "Installer release file changed: $($file.path)"
         }
         if ($file.path.EndsWith('.msi')) { Assert-StablePackageSignature $path }
     }
-    $receipt = Read-MvpJson (Join-Path $Root 'release-installers.json')
     Assert-InstallerReleaseIdentity $receipt
     foreach ($field in @('source_revision','version','release_sequence')) {
         if ($receipt.$field -cne $Record.$field) { throw "Installer build receipt mismatch: $field" }
     }
+    $receipt
 }
 
 function Get-ReleaseDownload {
@@ -115,7 +120,8 @@ if ($operation -ceq 'sign') {
         if ($name.EndsWith('.msi')) { Assert-StablePackageSignature $path }
         $evidence
     }
-    $receipt = Read-MvpJson (Join-Path $root 'release-installers.json')
+    $receiptEvidence = $files | Where-Object path -ceq 'release-installers.json'
+    $receipt = Read-MvpJson (Join-Path $root $receiptEvidence.path) -ExpectedSha256 $receiptEvidence.sha256 -ExpectedBytes $receiptEvidence.bytes
     Assert-InstallerReleaseIdentity $receipt
     $document = [ordered]@{
         schema_version = 1; target = 'windows-x64'; channel = $Channel
@@ -136,12 +142,12 @@ if ($MinimumSequence -lt 1 -or $TrustedSignerSha256 -notmatch '^[0-9a-f]{64}$') 
 if ($operation -ceq 'verify') {
     $root = (Get-MvpBundleDirectory $Directory).FullName
     $release = Read-InstallerSignedManifest $root
-    Test-InstallerReleaseFiles $root $release
+    $receipt = Test-InstallerReleaseFiles $root $release
     if ($InstalledRole) {
         $verifyImage = if ($Channel -ceq 'stable') {
             { param($InstalledPath) Assert-StablePackageSignature $InstalledPath }
         }
-        Test-InstalledRolePayload (Read-MvpJson (Join-Path $root 'release-installers.json')) $InstalledRole $verifyImage
+        Test-InstalledRolePayload $receipt $InstalledRole $verifyImage
     }
 } else {
     if ($Channel -ceq 'stable') {
@@ -175,7 +181,7 @@ if ($operation -ceq 'verify') {
                 Get-ReleaseDownload $client $uri (Join-Path $scratch $file.path) $file.bytes
             } finally { $client.Dispose() }
         }
-        Test-InstallerReleaseFiles $scratch $release
+        $null = Test-InstallerReleaseFiles $scratch $release
         [IO.Directory]::Move($scratch, $destination)
     } finally {
         $handler.Dispose()
