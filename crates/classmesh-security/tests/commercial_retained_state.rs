@@ -509,10 +509,14 @@ fn prepared_refresh_requires_signed_fresh_anchor_bound_to_current_context() {
     let cp = checkpoint(&old, kid, &key);
     let clock = time(SCOPE).observe(BOOT, 101000).unwrap();
     let bytes = encode_test_retained_state(2, &old, &cp, &clock, identity()).unwrap();
-    let reference = ProtectedReference::for_candidate(SCOPE, 2, &bytes).unwrap();
+    let encoded = std::str::from_utf8(&bytes).unwrap();
+    let time_field = format!(",\"anchor_server_time\":{NOW}");
+    assert_eq!(encoded.matches(&time_field).count(), 1);
+    let legacy_bytes = Zeroizing::new(encoded.replacen(&time_field, "", 1).into_bytes());
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, &legacy_bytes).unwrap();
     let slot = BlobSlot {
         generation: 2,
-        bytes: &bytes,
+        bytes: &legacy_bytes,
     };
     let new_boot = "33333333-3333-4333-8333-333333333333";
     let new_challenge = "44444444-4444-4444-8444-444444444444";
@@ -526,6 +530,25 @@ fn prepared_refresh_requires_signed_fresh_anchor_bound_to_current_context() {
         boot: new_boot,
         tick_ms: 1000,
     };
+    let legacy_on_original_boot = TestRetainedSession {
+        boot: BOOT,
+        tick_ms: 101000,
+        ..e
+    };
+    for (intent, decision) in [
+        (SessionIntent::StartNew, LocalDecision::Deny),
+        (SessionIntent::StopOrCleanup, LocalDecision::Allow),
+    ] {
+        assert_eq!(
+            evaluate_test_retained_session(
+                LocalDecision::Allow,
+                intent,
+                legacy_on_original_boot,
+                |_, bytes| Some(Zeroizing::new(bytes.to_vec())),
+            ),
+            decision
+        );
+    }
     let rng = SystemRandom::new();
     let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let signer =

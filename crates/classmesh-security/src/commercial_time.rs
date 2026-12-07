@@ -23,6 +23,7 @@ pub struct TimeCheckpoint {
     last_ms: u64,
     anchor_floor: u64,
     floor: u64,
+    anchor_server_time: Option<u64>,
 }
 // Private wire adapter. Recovered arithmetic is checked before observation.
 #[derive(Serialize, Deserialize)]
@@ -35,6 +36,8 @@ pub(crate) struct TimeCheckpointWire {
     last_ms: u64,
     anchor_floor: u64,
     floor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor_server_time: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeUncertain;
@@ -48,6 +51,11 @@ impl TimeCheckpoint {
             && self.last_ms <= MAX_SAFE
             && self.last_ms - self.anchor_ms <= MAX_ELAPSED
             && self.floor <= MAX_SAFE
+            && self.anchor_server_time.is_none_or(|server_time| {
+                self.anchor_floor
+                    .checked_sub(server_time)
+                    .is_some_and(|delay_seconds| delay_seconds <= 10)
+            })
             && self
                 .anchor_floor
                 .checked_add((self.last_ms - self.anchor_ms) / 1000)
@@ -66,6 +74,13 @@ impl TimeCheckpoint {
     }
     pub fn floor(&self) -> u64 {
         self.floor
+    }
+    /// Earliest defensible issuance time. The signed server time is already
+    /// known at receipt; unobserved network transit never advances this bound.
+    /// A legacy checkpoint must refresh before admitting a new session.
+    pub(crate) fn issuance_time(&self) -> Option<u64> {
+        self.anchor_server_time?
+            .checked_add((self.last_ms - self.anchor_ms) / 1000)
     }
     pub fn observe(&self, boot: &str, tick: u64) -> Result<Self, TimeUncertain> {
         if boot != self.boot
@@ -191,6 +206,7 @@ fn accept_test_time_anchor(
         last_ms: r.received_ms,
         anchor_floor: floor,
         floor,
+        anchor_server_time: Some(a.server_time),
     })
 }
 

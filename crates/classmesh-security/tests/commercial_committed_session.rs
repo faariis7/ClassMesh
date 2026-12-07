@@ -57,6 +57,10 @@ fn checkpoint(token: &str, kid: &str, key: &[u8]) -> GrantCheckpoint {
     cp
 }
 fn time(device: &str) -> TimeCheckpoint {
+    time_with_request_delay(device, 0)
+}
+
+fn time_with_request_delay(device: &str, delay_ms: u64) -> TimeCheckpoint {
     let rng = SystemRandom::new();
     let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let signer =
@@ -81,11 +85,52 @@ fn time(device: &str) -> TimeCheckpoint {
             device,
             challenge: CHALLENGE,
             boot: BOOT,
-            sent_ms: 1000,
+            sent_ms: 1000 - delay_ms,
             received_ms: 1000,
         },
     )
     .unwrap()
+}
+
+#[test]
+fn new_session_requires_issuance_at_the_conservative_time_boundary() {
+    let fixture = fixture();
+    let key = key(&fixture);
+    let kid = fixture["kid"].as_str().unwrap();
+    let renewed = token(&fixture, "renewed");
+    let grant = checkpoint(&renewed, kid, &key);
+    let clock = time_with_request_delay(SCOPE, 900);
+    let reference = ProtectedReference::for_candidate(SCOPE, 1, renewed.as_bytes()).unwrap();
+    let evidence = TestCommittedSession {
+        identity: identity(),
+        grant_kid: kid,
+        grant_key: &key,
+        reference: Some(&reference),
+        primary: Some(BlobSlot {
+            generation: 1,
+            bytes: renewed.as_bytes(),
+        }),
+        staged: None,
+        retained_grant: Some(&grant),
+        retained_time: Some(&clock),
+        boot: BOOT,
+        tick_ms: 100_999,
+    };
+    assert_eq!(
+        evaluate_test_committed_session(LocalDecision::Allow, SessionIntent::StartNew, evidence),
+        LocalDecision::Deny
+    );
+    assert_eq!(
+        evaluate_test_committed_session(
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            TestCommittedSession {
+                tick_ms: 101_000,
+                ..evidence
+            },
+        ),
+        LocalDecision::Allow
+    );
 }
 #[test]
 fn exact_committed_token_and_retained_state_are_required_for_new_session() {

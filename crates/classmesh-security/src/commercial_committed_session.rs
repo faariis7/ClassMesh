@@ -44,14 +44,13 @@ fn eligible(
     let now = e
         .retained_time?
         .observe_for_device(e.identity.device, e.boot, e.tick_ms)
-        .ok()?
-        .floor();
+        .ok()?;
     let decoded = decode(e.identity.device, bytes)?;
     if decoded.is_empty() || decoded.len() > MAX_GRANT_BYTES {
         return None;
     }
     let token = std::str::from_utf8(&decoded).ok()?;
-    eligible_decoded_grant(token, e.grant_kid, e.grant_key, e.identity, now, retained)
+    eligible_decoded_grant(token, e.grant_kid, e.grant_key, e.identity, &now, retained)
 }
 
 pub(crate) fn eligible_decoded_grant(
@@ -59,20 +58,21 @@ pub(crate) fn eligible_decoded_grant(
     kid: &str,
     key: &[u8],
     identity: GrantIdentity<'_>,
-    now: u64,
+    now: &TimeCheckpoint,
     retained: &GrantCheckpoint,
 ) -> Option<()> {
     if !matches!(
-        advance_test_grant(token, kid, key, identity, now, Some(retained)).ok()?,
+        advance_test_grant(token, kid, key, identity, now.floor(), Some(retained)).ok()?,
         AdvanceResult::Unchanged(_)
     ) {
         return None;
     }
-    let verified = verify_test_grant(token, kid, key, identity, now).ok()?;
-    matches!(
-        verified.status(),
-        GrantStatus::Active | GrantStatus::Perpetual
-    )
+    let verified = verify_test_grant(token, kid, key, identity, now.floor()).ok()?;
+    (verified.issued_at() <= now.issuance_time()?
+        && matches!(
+            verified.status(),
+            GrantStatus::Active | GrantStatus::Perpetual
+        ))
     .then_some(())
 }
 

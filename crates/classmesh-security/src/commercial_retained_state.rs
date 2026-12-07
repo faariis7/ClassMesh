@@ -129,14 +129,13 @@ fn evaluate(
     let now = record
         .time
         .observe_for_device(e.identity.device, e.boot, e.tick_ms)
-        .ok()?
-        .floor();
+        .ok()?;
     eligible_decoded_grant(
         record.token,
         e.grant_kid,
         e.grant_key,
         e.identity,
-        now,
+        &now,
         &record.grant,
     )
 }
@@ -255,7 +254,12 @@ pub fn prepare_test_retained_update(
     )
     .map_err(|_| InvalidRetainedState)?
     {
-        AdvanceResult::Accepted(g) => (next_token, g),
+        AdvanceResult::Accepted(g) => {
+            if g.issued_at() > time.issuance_time().ok_or(InvalidRetainedState)? {
+                return Err(InvalidRetainedState);
+            }
+            (next_token, g)
+        }
         AdvanceResult::Unchanged(g) => (old.token, g),
     };
     let plaintext = encode_test_retained_state(generation, token, &grant, &time, e.identity)?;
