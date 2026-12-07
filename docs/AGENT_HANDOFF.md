@@ -1,3 +1,50 @@
+## Unified Windows integration checkpoint — 2026-12-07
+
+Use the single candidate against `main` at
+`0559455700196bdc54922be764b4539337ee18dc`. The runtime tree comes from
+[#818](https://github.com/faariis7/ClassMesh/pull/818) at
+`fbd8f61c585a04b17c23a64ef600ebd38aae5ab7`. Git ancestry includes #810,
+#811, #812, #813 and #815. The follow-up changes only documentation.
+
+- #814's two behaviors are covered on the established Service route. The
+  route delivers authentic correlated initial and terminal replies within
+  one completion budget, cancels on pre-commit admission expiry and retires
+  after an unknown committed outcome. Retiring the route does not undo a
+  committed operation; a reconnect does not authorize replay. #814's
+  ARM64 Service run and isolated elevated ACL check remain historical
+  evidence for that branch. [Original #814 evidence](https://github.com/faariis7/ClassMesh/blob/6ad1ce9e9172da9923f77109c5247bd7e053206d/docs/TEACHER_RESULT_DEADLINE.md)
+- #816's baseline and runbook are retained in the [work plan](WORK_PLAN.md)
+  and [Azure qualification procedure](WINDOWS_AZURE_EVALUATION.md). The
+  old direct-main Clippy failure is reproduced on main with Rustls 0.23.48.
+  The unified workspace and fuzz locks select 0.23.46. Provider selection,
+  the warnings-denied lint and the audit policy remain in force. [#816 CI](https://github.com/faariis7/ClassMesh/actions/runs/47699245533)
+- Use Preview 0.0.3031 only with evidence for the exact #818 source. Windows
+  Build and Portable Rust passed in run 47702562801, attempt 1. Artifact
+  16011146152 verified all 51 files and six SBOMs against the authenticated
+  job's receipt pin. Archive SHA-256
+  `3eeed3d82f84e5e3117f8b90e32dd3f6866e486ac2593ad756fb271e564244f9`.
+  Receipt SHA-256
+  `45c528bc4ec6ef34666b351d7762e82be1dbb8a4f37e0ac81ab52f4a8f79cd7f`.
+  [CI run](https://github.com/faariis7/ClassMesh/actions/runs/47702562801)
+- #818 direct full-history Gitleaks and CodeQL passed. The eight earlier
+  fingerprints are per-occurrence dispositions for independently checked
+  synthetic fixtures. Windows and Portable CI, RustSec, CodeQL, Gitleaks,
+  fuzz and artifact verification must be attributed to their exact source.
+  [Finding dispositions](evidence/GITLEAKS_HISTORICAL_FINDINGS_2026-12-05.md)
+- VM1 ran 18/18 native ARM64 Service route regressions and the isolated
+  synthetic Registry/DPAPI coherence proof. The proof confirmed recovery
+  after transaction interruption and filtered-user denial, then confirmed
+  deletion of its own Registry key and checkpoint files. It did not reboot
+  the guest. The Service regressions use loopback mTLS and simulated Worker
+  replies. [Native P6 procedure](COMMERCIAL_NATIVE_COHERENT_REGISTRY_LAB.md)
+
+Release approval remains with the exact-head reviewers and #688 acceptance.
+Azure x64 is offline. The package is unsigned. Protected SCM/IPC and actual
+Teacher–Student actions require the approved images, local enrollment and
+operator window. Physical video/recovery and signed MSI acceptance have
+separate procedures. Keep the previous verified artifact for rollback and
+retain protected state and release floors. [Release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
 ## Final Windows integration handoff
 
 Use the advanced qualification procedure for the extended QUIC measurements

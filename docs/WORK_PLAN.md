@@ -1,3 +1,26 @@
+## Unified candidate and qualification gates — 2026-12-07
+
+Qualify the complete #818 lineage as one integration candidate. Keep the
+overlapping #814 implementation and #816 documentation branch as historical
+refs. The unified route includes the pre-commit regression, and the Azure
+procedure retains the original x64 helper baseline of 29 bundle and 30
+diagnostics tests at `0559455700196bdc54922be764b4539337ee18dc`.
+[Candidate handoff](AGENT_HANDOFF.md)
+
+VM1 ARM64 can qualify native Service tests, synthetic protected storage and
+ordinary Preview startup. The Azure lab is the native x64 guest for clean
+MSI and interactive qualification when access is restored within the
+existing operator budget. Reserve the physical lab for real presentation,
+focused monitoring, recovery and network acceptance. Keep #688 open for
+approved protected and signed images, exact Service/Worker IPC and an actual
+ordinary-account Teacher and Student acknowledgment. [Azure procedure](WINDOWS_AZURE_EVALUATION.md)
+
+Commercial P6 is still default-off. The isolated native checkpoint qualifies
+the synthetic mechanism. Service-owned state, device activation under
+approved trust, active/expiry entitlement policy, recovery and an anchor
+outside the local rollback scope still require separate acceptance.
+[P6 contract](COMMERCIAL_TEACHER_SERVICE_CONTRACT.md)
+
 ## Final Windows release integration
 
 Run the sustained clean and impaired classroom fixture and preserve latency,

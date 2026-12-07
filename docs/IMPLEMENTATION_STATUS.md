@@ -1,3 +1,24 @@
+## Verified Preview checkpoint — 2026-12-07
+
+[#818](https://github.com/faariis7/ClassMesh/pull/818) at
+`fbd8f61c585a04b17c23a64ef600ebd38aae5ab7` adds established-route bounds
+for Focused UDP and both Presentation transports. The stacked Teacher,
+administrative reply and live file-pull authorization changes are included.
+When an exact committed result is unavailable, the route retires and the
+session releases its owned resources. Media and key responses recheck live
+authorization before egress. Clipboard read returns an unavailable response
+without text; clipboard write has no enabled executor.
+
+Hosted Windows Stable and Rust 1.88 each passed 1,871 workspace tests, and
+Windows Commercial opt-in passed 341. Portable verification passed 1,363
+workspace tests and 205 Commercial opt-in tests. macOS reproduced both
+counts, Rustfmt, Clippy and 9 release verifier tests. VM1 native ARM64
+passed 18 loopback Service route tests and the isolated synthetic native
+Registry/DPAPI coherence exercise. The Preview kit verified all 51 files.
+Hosted MSI fixtures exercised both role lifecycles and four registered-Service
+refusals. Signed and protected runtime acceptance remains open.
+[Exact workflows and handoff](AGENT_HANDOFF.md)
+
 ## Final Windows release candidate
 
 The classroom harness also supports sustained 30-connection clean and impaired
