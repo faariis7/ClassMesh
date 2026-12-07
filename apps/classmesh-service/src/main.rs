@@ -2548,7 +2548,8 @@ mod windows_service_app {
                     Some(command) => {
                         // Do not resolve a queued Lock against a replacement Worker.
                         let session = bound_system_action_session(dispatch.worker, |binding| {
-                            workers.owns_worker_binding(binding)
+                            supervisor.active_session() == Some(SessionId(binding.session_id))
+                                && workers.owns_worker_binding(binding)
                         });
                         match session {
                             Some(session) => dispatch
