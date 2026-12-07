@@ -290,6 +290,7 @@ pub(crate) enum SystemActionDispatchOutcome {
 pub(crate) struct SystemActionDispatch {
     pub(crate) request_id: u64,
     pub(crate) action: AuthorizedSystemAction,
+    pub(crate) worker: Option<WorkerRouteBinding>,
     pub(crate) commit: SystemActionCommit,
     pub(crate) reply_tx: oneshot::Sender<SystemActionDispatchOutcome>,
 }
@@ -3524,6 +3525,11 @@ async fn run_established_session(
                 let dispatch = SystemActionDispatch {
                     request_id,
                     action,
+                    worker: if wire_action == SystemAction::Lock {
+                        admitted_worker
+                    } else {
+                        None
+                    },
                     commit: commit.clone(),
                     reply_tx,
                 };
