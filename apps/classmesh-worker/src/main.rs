@@ -524,9 +524,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     encoder_benchmark = None;
                     encoder_cache_query_pending = false;
                     encoder_cache_checked = false;
-                    if let Some(stream) = active_udp_stream.as_mut() {
-                        stream.reset_pipeline();
-                    }
+                    retire_focused_capture(&mut active_focused_profile, &mut active_udp_stream);
                     capture_restart.clear();
                     eprintln!("ClassMesh Worker DXGI capture suspended by Service");
                     continue;
@@ -567,8 +565,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 classmesh_windows_runtime::ipc::IpcControlCommand::ClearFocusedProfile => {
-                    active_focused_profile = None;
-                    active_udp_stream = None;
+                    retire_focused_capture(&mut active_focused_profile, &mut active_udp_stream);
                     capture_due = Instant::now();
                     eprintln!("ClassMesh Worker cleared focused media profile");
                     continue;
@@ -1763,6 +1760,15 @@ impl FocusedWorkerProfile {
 }
 
 #[cfg(windows)]
+fn retire_focused_capture<Stream>(
+    profile: &mut Option<FocusedWorkerProfile>,
+    stream: &mut Option<Stream>,
+) {
+    *profile = None;
+    *stream = None;
+}
+
+#[cfg(windows)]
 fn next_capture_due(profile: Option<FocusedWorkerProfile>) -> std::time::Instant {
     let now = std::time::Instant::now();
     let Some(profile) = profile else {
@@ -2425,6 +2431,22 @@ fn main() {
 #[cfg(all(test, windows))]
 mod focused_profile_tests {
     use super::*;
+
+    #[test]
+    fn suspend_retires_the_focused_profile_and_transport() {
+        let mut profile = Some(FocusedWorkerProfile {
+            stream_id: 7,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_kbps: 900,
+        });
+        let mut transport = Some(());
+        retire_focused_capture(&mut profile, &mut transport);
+        assert!(profile.is_none());
+        assert!(transport.is_none());
+        retire_focused_capture(&mut profile, &mut transport);
+    }
 
     #[test]
     fn sensitive_key_install_routes_to_dedicated_worker_event() {
