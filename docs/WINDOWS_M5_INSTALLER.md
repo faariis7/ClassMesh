@@ -13,6 +13,34 @@ Preview and stable have distinct Windows Installer identities and paths. Retire 
 
 Native x64 is the MSI support target. The package checks Windows architecture and the matching x64 v14 runtime DLL versions in System32. Distribute the current [Microsoft-signed x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) as a managed prerequisite. The existing [Windows MVP preflight](WINDOWS_MVP_QUICKSTART.md) also checks both Registry views for conflicting runtime metadata. Record the exact VC minimum from `release-installers.json`.
 
+## Classroom setup after installing Preview
+
+Run `qualification/windows-classroom-setup.ps1` from the verified release kit.
+Choose `-Role Teacher` or `-Role Student` and the installed channel. In the
+designated enrollment context, run `-Step Request -Request <new-file.pb>` and send
+the request to your enrollment authority. Once the authority returns the signed
+response, run `-Step Prepare` with the original `-Request`, `-ApprovedResult`,
+independently approved `-TrustRoot`.
+
+For Teacher, Prepare exports the verified machine identity. Build the approved
+roster policy with that export, then run `-Step PlanTeacherPolicy` with
+`-TeacherPolicy` and the reviewed `-Epoch`. For Student, supply `-Epoch`,
+`-ApprovedStudentRuntime` and the approved Teacher's enrollment request,
+result and trust roots via `-ApprovedTeacherRequest`, `-ApprovedTeacherResult`
+and `-ApprovedTeacherTrustRoot`. Use `-AllowTeacherMessage` when that exact
+permission is approved. Prepare checks the exact inputs via the existing tools
+and prints the paths for protected publication.
+
+Publish using the [Teacher Live Mode](../tools/classmesh-lab/WINDOWS_TEACHER_LIVE.md)
+and [protected Student procedure](MVP_SERVICE_PROTECTED_PREFLIGHT.md). Run
+`-Step Check` on each role after publication and SCM setup. Run Teacher Check
+as the designated ordinary Teacher account and keep the Student Windows session
+signed in for Worker initialization. For a disposable approved Windows lab,
+`-Role Student -Step QualifyService` invokes the guarded SCM registration and
+cleanup with the exact Service, Worker and provisioner SHA-256 pins, approved
+signer and independent approvals. It accepts the existing bounded
+`-QualificationWindowSeconds` for the Teacher check.
+
 ## Administration
 
 Use a trusted administrative console or an organization-managed deployment running in the approved machine context. Store packages and logs in admin-writable storage with ordinary users limited to read access. Validate the manifest from a trusted checkout before using any managed package. The examples below use the Teacher package. Substitute `ClassMeshStudent-x64.msi` for student staging.

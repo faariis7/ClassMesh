@@ -595,6 +595,11 @@ jobs:
           Copy-Item target/release/classmesh-teacher-roster-lab.exe phase6f-bundle/
           Copy-Item target/release/classmesh-teacher-policy.exe phase6f-bundle/
           Copy-Item scripts/phase6f-two-pc.ps1 phase6f-bundle/
+          Copy-Item scripts/windows-classroom-setup.ps1 phase6f-bundle/
+          foreach ($helper in @('mvp-service-scm-guarded.ps1', 'Assert-LocalAbsolutePath.ps1',
+              'Assert-ApprovedReleaseSigner.ps1', 'Wait-ApprovedM2QualificationWindow.ps1')) {
+            Copy-Item "scripts/$helper" phase6f-bundle/
+          }
           $bundle = (Resolve-Path phase6f-bundle).Path
           $revision = (git rev-parse HEAD)
           if ($LASTEXITCODE -ne 0 -or $revision -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid lab checkout revision' }
