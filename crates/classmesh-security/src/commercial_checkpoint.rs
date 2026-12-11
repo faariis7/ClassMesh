@@ -43,6 +43,9 @@ impl GrantCheckpoint {
     pub fn term_revision(&self) -> u64 {
         self.term_revision
     }
+    pub(crate) fn issued_at(&self) -> u64 {
+        self.issued_at
+    }
     pub fn artifact_digest(&self) -> &[u8; 32] {
         &self.artifact_digest
     }

@@ -21,6 +21,7 @@ const DEFAULT_PAYLOAD_BYTES: usize = 1_000;
 const DEFAULT_CERT_PATH: &str = "classmesh-quic-cert.der";
 const QUIC_DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const LATENCY_WINDOW: usize = 60_000;
+const PENDING_SEND_WINDOW: usize = 65_536;
 const ACK_DRAIN_GRACE: Duration = Duration::from_millis(750);
 
 type AnyError = Box<dyn Error + Send + Sync + 'static>;
@@ -50,6 +51,7 @@ struct ClientStats {
     acknowledgements: u64,
     invalid_acknowledgements: u64,
     latency: LatencyTracker,
+    pending: Vec<Option<(u64, u64)>>,
 }
 
 impl Default for ClientStats {
@@ -62,8 +64,23 @@ impl Default for ClientStats {
             acknowledgements: 0,
             invalid_acknowledgements: 0,
             latency: LatencyTracker::new(LATENCY_WINDOW),
+            pending: vec![None; PENDING_SEND_WINDOW],
         }
     }
+}
+
+impl ClientStats {
+    fn record_send(&mut self, sequence: u64, sent_us: u64, bytes: usize) {
+        self.pending[send_slot(sequence)] = Some((sequence, sent_us));
+        self.accepted = self.accepted.saturating_add(1);
+        self.accepted_bytes = self
+            .accepted_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+}
+
+fn send_slot(sequence: u64) -> usize {
+    (sequence % PENDING_SEND_WINDOW as u64) as usize
 }
 
 #[derive(Debug)]
@@ -328,13 +345,11 @@ async fn run_udp_client(
     while Instant::now() < deadline {
         tokio::select! {
             _ = ticker.tick() => {
-                let packet = build_packet(DATA_MAGIC, sequence, elapsed_us(started), payload_bytes);
+                let sent_us = elapsed_us(started);
+                let packet = build_packet(DATA_MAGIC, sequence, sent_us, payload_bytes);
                 stats.attempted = stats.attempted.saturating_add(1);
                 match socket.send(&packet).await {
-                    Ok(sent) => {
-                        stats.accepted = stats.accepted.saturating_add(1);
-                        stats.accepted_bytes = stats.accepted_bytes.saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
-                    }
+                    Ok(sent) => stats.record_send(sequence, sent_us, sent),
                     Err(error) => {
                         stats.send_errors = stats.send_errors.saturating_add(1);
                         eprintln!("UDP benchmark send failed: {error}");
@@ -372,6 +387,7 @@ async fn run_quic_client(
     client_config.transport_config(Arc::new(quic_transport_config()));
     let mut endpoint = Endpoint::client(any_address_for(remote.ip()))?;
     endpoint.set_default_client_config(client_config);
+    let connecting_since = Instant::now();
     let connection = endpoint.connect(remote, "classmesh.local")?.await?;
     let max_datagram_size = connection
         .max_datagram_size()
@@ -383,10 +399,11 @@ async fn run_quic_client(
         .into());
     }
     eprintln!(
-        "QUIC connected: peer={}, max_datagram_size={}, initial_rtt_ms={:.2}",
+        "QUIC connected: peer={}, max_datagram_size={}, initial_rtt_ms={:.2} setup_ms={:.2}",
         connection.remote_address(),
         max_datagram_size,
-        connection.rtt().as_secs_f64() * 1_000.0
+        connection.rtt().as_secs_f64() * 1_000.0,
+        connecting_since.elapsed().as_secs_f64() * 1_000.0
     );
 
     let started = Instant::now();
@@ -399,13 +416,11 @@ async fn run_quic_client(
     while Instant::now() < deadline {
         tokio::select! {
             _ = ticker.tick() => {
-                let packet = build_packet(DATA_MAGIC, sequence, elapsed_us(started), payload_bytes);
+                let sent_us = elapsed_us(started);
+                let packet = build_packet(DATA_MAGIC, sequence, sent_us, payload_bytes);
                 stats.attempted = stats.attempted.saturating_add(1);
                 match connection.send_datagram(Bytes::from(packet)) {
-                    Ok(()) => {
-                        stats.accepted = stats.accepted.saturating_add(1);
-                        stats.accepted_bytes = stats.accepted_bytes.saturating_add(u64::try_from(payload_bytes).unwrap_or(u64::MAX));
-                    }
+                    Ok(()) => stats.record_send(sequence, sent_us, payload_bytes),
                     Err(error) => {
                         stats.send_errors = stats.send_errors.saturating_add(1);
                         eprintln!("QUIC benchmark send rejected: {error}");
@@ -495,15 +510,19 @@ async fn drain_quic_acks(
 }
 
 fn observe_ack(data: &[u8], started: Instant, stats: &mut ClientStats) {
-    let Some((_sequence, sent_us)) = parse_packet(data, ACK_MAGIC) else {
+    let Some((sequence, sent_us)) = parse_packet(data, ACK_MAGIC) else {
         stats.invalid_acknowledgements = stats.invalid_acknowledgements.saturating_add(1);
         return;
     };
-    stats.acknowledgements = stats.acknowledgements.saturating_add(1);
     let now_us = elapsed_us(started);
-    if now_us >= sent_us {
-        stats.latency.observe(now_us - sent_us);
+    let slot = &mut stats.pending[send_slot(sequence)];
+    if *slot != Some((sequence, sent_us)) || now_us < sent_us {
+        stats.invalid_acknowledgements = stats.invalid_acknowledgements.saturating_add(1);
+        return;
     }
+    *slot = None;
+    stats.acknowledgements = stats.acknowledgements.saturating_add(1);
+    stats.latency.observe(now_us - sent_us);
 }
 
 fn report_server(stats: &ServerStats) {
@@ -686,6 +705,42 @@ mod tests {
         assert_eq!(tracker.max_ms(), 4.0);
         assert_eq!(tracker.percentile_ms(50), 3.0);
         assert_eq!(tracker.percentile_ms(100), 4.0);
+    }
+
+    #[test]
+    fn acknowledgement_counters_exclude_duplicates_and_unmatched_packets() {
+        let started = Instant::now() - Duration::from_millis(10);
+        let mut stats = ClientStats::default();
+        // Two sends were accepted. The peer acknowledges them out of order,
+        // repeats one, and sends a bogus response with a future timestamp.
+        stats.record_send(1, 0, HEADER_LEN);
+        stats.record_send(2, 0, HEADER_LEN);
+        let packets = [(2, 0), (1, 0), (2, 0), (9, u64::MAX)];
+        for (sequence, sent_us) in packets {
+            observe_ack(
+                &build_packet(ACK_MAGIC, sequence, sent_us, HEADER_LEN),
+                started,
+                &mut stats,
+            );
+        }
+        assert_eq!(stats.acknowledgements, 2);
+        assert_eq!(stats.latency.samples, 2);
+        assert_eq!(stats.invalid_acknowledgements, 2);
+    }
+
+    #[test]
+    fn retired_slot_and_wrong_timestamp_cannot_consume_the_current_ack() {
+        let mut stats = ClientStats::default();
+        let started = Instant::now() - Duration::from_millis(10);
+        let next = PENDING_SEND_WINDOW as u64;
+        stats.record_send(0, 0, HEADER_LEN);
+        stats.record_send(next, 1, HEADER_LEN);
+        for (sequence, sent_us) in [(0, 0), (next, 0), (next, 1)] {
+            let packet = build_packet(ACK_MAGIC, sequence, sent_us, HEADER_LEN);
+            observe_ack(&packet, started, &mut stats);
+        }
+        assert_eq!(stats.acknowledgements, 1);
+        assert_eq!(stats.invalid_acknowledgements, 2);
     }
 
     #[test]

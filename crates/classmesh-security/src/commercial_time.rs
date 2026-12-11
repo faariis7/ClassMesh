@@ -1,5 +1,5 @@
 //! Synthetic signed time, not an OS-authenticated boot or durable time source.
-use crate::commercial_grant::{decode, id, uuid};
+use crate::commercial_grant::{decode, decode_json_object, id, uuid};
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,7 @@ pub struct TimeCheckpoint {
     last_ms: u64,
     anchor_floor: u64,
     floor: u64,
+    anchor_issuance_floor: Option<u64>,
 }
 // Private wire adapter. Recovered arithmetic is checked before observation.
 #[derive(Serialize, Deserialize)]
@@ -35,6 +36,13 @@ pub(crate) struct TimeCheckpointWire {
     last_ms: u64,
     anchor_floor: u64,
     floor: u64,
+    // Keep the original wire field so existing canonical records are readable.
+    #[serde(
+        rename = "anchor_server_time",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    anchor_issuance_floor: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeUncertain;
@@ -48,6 +56,11 @@ impl TimeCheckpoint {
             && self.last_ms <= MAX_SAFE
             && self.last_ms - self.anchor_ms <= MAX_ELAPSED
             && self.floor <= MAX_SAFE
+            && self.anchor_issuance_floor.is_none_or(|issuance_floor| {
+                self.anchor_floor
+                    .checked_sub(issuance_floor)
+                    .is_some_and(|delay_seconds| delay_seconds <= 10)
+            })
             && self
                 .anchor_floor
                 .checked_add((self.last_ms - self.anchor_ms) / 1000)
@@ -66,6 +79,13 @@ impl TimeCheckpoint {
     }
     pub fn floor(&self) -> u64 {
         self.floor
+    }
+    /// Earliest defensible issuance time from signed time and the same-boot
+    /// monotonic clock. Network transit alone never advances this bound.
+    /// A legacy checkpoint must refresh before admitting a new session.
+    pub(crate) fn issuance_time(&self) -> Option<u64> {
+        self.anchor_issuance_floor?
+            .checked_add((self.last_ms - self.anchor_ms) / 1000)
     }
     pub fn observe(&self, boot: &str, tick: u64) -> Result<Self, TimeUncertain> {
         if boot != self.boot
@@ -138,8 +158,8 @@ fn accept_test_time_anchor(
     if parts.next().is_some() {
         return Err(TimeUncertain);
     }
-    let header: Header = serde_json::from_slice(&decode(h).map_err(|_| TimeUncertain)?)
-        .map_err(|_| TimeUncertain)?;
+    let header: Header =
+        decode_json_object(&decode(h).map_err(|_| TimeUncertain)?).map_err(|_| TimeUncertain)?;
     if header.alg != "ES256" || header.kid != kid || header.typ != "classmesh-test-time-anchor+jwt"
     {
         return Err(TimeUncertain);
@@ -165,6 +185,7 @@ fn accept_test_time_anchor(
         .checked_add((r.received_ms - r.sent_ms).div_ceil(1000))
         .filter(|n| *n <= MAX_SAFE)
         .ok_or(TimeUncertain)?;
+    let mut issuance_floor = a.server_time;
     if let Some(old) = previous {
         if old.device != r.device || old.challenge == r.challenge || a.server_time < old.floor {
             return Err(TimeUncertain);
@@ -181,6 +202,13 @@ fn accept_test_time_anchor(
             if floor < projected {
                 return Err(TimeUncertain);
             }
+            if let Some(prior_issuance) = old
+                .observe(r.boot, r.received_ms)
+                .ok()
+                .and_then(|prior| prior.issuance_time())
+            {
+                issuance_floor = issuance_floor.max(prior_issuance);
+            }
         }
     }
     Ok(TimeCheckpoint {
@@ -191,6 +219,7 @@ fn accept_test_time_anchor(
         last_ms: r.received_ms,
         anchor_floor: floor,
         floor,
+        anchor_issuance_floor: Some(issuance_floor),
     })
 }
 

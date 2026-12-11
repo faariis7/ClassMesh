@@ -8,8 +8,8 @@ use classmesh_core::recovery::RecoveryPolicy;
 use classmesh_protocol::control_wire::ControlEnvelope;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
-    ClientConfig, Connection, Endpoint, IdleTimeout, RecvStream, SendStream, ServerConfig,
-    TransportConfig,
+    ClientConfig, Connection, ConnectionError, Endpoint, IdleTimeout, ReadError, ReadExactError,
+    RecvStream, SendStream, ServerConfig, TransportConfig, WriteError,
 };
 use rustls::RootCertStore;
 use rustls::client::ResolvesClientCert;
@@ -26,6 +26,8 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_QUIC_KEEPALIVE: Duration = Duration::from_secs(4);
+/// Authenticated Service retirement with a fresh Hello required.
+pub const SERVICE_RECONNECT_CODE: u32 = 1;
 pub const MAX_CONTROL_BIDI_STREAMS: u32 = 4;
 pub const DEFAULT_RECONNECT_POLICY: RecoveryPolicy = RecoveryPolicy {
     max_attempts: 8,
@@ -39,7 +41,21 @@ pub enum ControlTransportError {
     Timeout { operation: &'static str },
     Configuration(String),
     Transport(String),
+    Connection(ConnectionError),
     EndpointClosed,
+}
+
+impl ControlTransportError {
+    pub fn can_reconnect(&self) -> bool {
+        match self {
+            Self::Timeout { .. }
+            | Self::Connection(ConnectionError::Reset | ConnectionError::TimedOut) => true,
+            Self::Connection(ConnectionError::ApplicationClosed(close)) => {
+                close.error_code == SERVICE_RECONNECT_CODE.into()
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Display for ControlTransportError {
@@ -51,6 +67,7 @@ impl Display for ControlTransportError {
                 write!(formatter, "control transport configuration: {error}")
             }
             Self::Transport(error) => write!(formatter, "control transport: {error}"),
+            Self::Connection(error) => write!(formatter, "control QUIC connection: {error}"),
             Self::EndpointClosed => write!(formatter, "control QUIC endpoint closed"),
         }
     }
@@ -60,6 +77,7 @@ impl Error for ControlTransportError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Frame(error) => Some(error),
+            Self::Connection(error) => Some(error),
             _ => None,
         }
     }
@@ -93,7 +111,7 @@ pub fn server_config_with_certificate(
     certificate_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -117,7 +135,7 @@ pub fn server_config_with_certificate(
 pub fn client_config_with_roots(
     roots: RootCertStore,
 ) -> Result<ClientConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -143,7 +161,7 @@ pub fn enrolled_server_config(
     private_key: PrivateKeyDer<'static>,
     client_cert_verifier: Arc<dyn ClientCertVerifier>,
 ) -> Result<ServerConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -168,7 +186,7 @@ pub fn enrolled_server_config_with_resolver(
     server_cert_resolver: Arc<dyn ResolvesServerCert>,
     client_cert_verifier: Arc<dyn ClientCertVerifier>,
 ) -> Result<ServerConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -192,7 +210,7 @@ pub fn enrolled_client_config(
     roots: RootCertStore,
     client_cert_resolver: Arc<dyn ResolvesClientCert>,
 ) -> Result<ClientConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -215,14 +233,14 @@ pub async fn connect(
 ) -> Result<Connection, ControlTransportError> {
     let connecting = endpoint
         .connect(remote, server_name)
-        .map_err(|error| ControlTransportError::Transport(error.to_string()))?;
+        .map_err(|error| ControlTransportError::Configuration(error.to_string()))?;
 
     timeout(DEFAULT_CONNECT_TIMEOUT, connecting)
         .await
         .map_err(|_| ControlTransportError::Timeout {
             operation: "QUIC connect",
         })?
-        .map_err(|error| ControlTransportError::Transport(error.to_string()))
+        .map_err(ControlTransportError::Connection)
 }
 
 pub(crate) fn validate_reconnect_policy(
@@ -331,7 +349,7 @@ impl ControlChannel {
             .map_err(|_| ControlTransportError::Timeout {
                 operation: "open control stream",
             })?
-            .map_err(|error| ControlTransportError::Transport(error.to_string()))?;
+            .map_err(ControlTransportError::Connection)?;
 
         Ok(Self {
             send,
@@ -350,7 +368,7 @@ impl ControlChannel {
             .map_err(|_| ControlTransportError::Timeout {
                 operation: "accept control stream",
             })?
-            .map_err(|error| ControlTransportError::Transport(error.to_string()))?;
+            .map_err(ControlTransportError::Connection)?;
 
         Ok(Self {
             send,
@@ -415,7 +433,10 @@ async fn send_control_envelope(
         .map_err(|_| ControlTransportError::Timeout {
             operation: "write control frame",
         })?
-        .map_err(|error| ControlTransportError::Transport(error.to_string()))
+        .map_err(|error| match error {
+            WriteError::ConnectionLost(cause) => ControlTransportError::Connection(cause),
+            _ => ControlTransportError::Transport(error.to_string()),
+        })
 }
 
 async fn receive_control_envelope(
@@ -428,7 +449,7 @@ async fn receive_control_envelope(
         .map_err(|_| ControlTransportError::Timeout {
             operation: "read control frame length",
         })?
-        .map_err(|error| ControlTransportError::Transport(error.to_string()))?;
+        .map_err(control_read_error)?;
 
     let length = declared_payload_len(prefix)?;
     // The raw payload/frame may contain a Phase 7E key grant. Zeroize both
@@ -441,7 +462,7 @@ async fn receive_control_envelope(
         .map_err(|_| ControlTransportError::Timeout {
             operation: "read control frame payload",
         })?
-        .map_err(|error| ControlTransportError::Transport(error.to_string()))?;
+        .map_err(control_read_error)?;
 
     let mut frame = Zeroizing::new(Vec::with_capacity(
         CONTROL_LENGTH_PREFIX_BYTES + payload.len(),
@@ -455,6 +476,19 @@ fn finish_control_send(send: &mut SendStream) -> Result<(), ControlTransportErro
     send.finish()
         .map_err(|error| ControlTransportError::Transport(error.to_string()))
 }
+
+fn control_read_error(error: ReadExactError) -> ControlTransportError {
+    match error {
+        ReadExactError::ReadError(ReadError::ConnectionLost(cause)) => {
+            ControlTransportError::Connection(cause)
+        }
+        _ => ControlTransportError::Transport(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+#[path = "quic/classroom.rs"]
+mod classroom;
 
 #[cfg(test)]
 mod tests {
@@ -482,9 +516,9 @@ mod tests {
         HandshakeError, ServerHelloConfig, client_hello, server_hello, server_hello_enrolled,
     };
 
-    type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+    pub(super) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
-    fn heartbeat() -> ControlEnvelope {
+    pub(super) fn heartbeat() -> ControlEnvelope {
         ControlEnvelope {
             control_session_id: 77,
             sequence: 1,
@@ -498,7 +532,7 @@ mod tests {
         }
     }
 
-    fn heartbeat_ack() -> ControlEnvelope {
+    pub(super) fn heartbeat_ack() -> ControlEnvelope {
         ControlEnvelope {
             control_session_id: 77,
             sequence: 1,
@@ -699,7 +733,7 @@ mod tests {
 
         let mut client_roots = RootCertStore::empty();
         client_roots.add(client_certificate.clone())?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider)
                 .build()
@@ -731,7 +765,7 @@ mod tests {
 
         let mut server_roots = RootCertStore::empty();
         server_roots.add(server_certificate)?;
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let certified_key = CertifiedKey::from_der(
             vec![client_certificate],
             client_private_key.into(),
@@ -790,8 +824,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn enrolled_quic_accepts_verified_client_certificate() -> TestResult {
+    pub(super) fn enrolled_loopback_endpoints() -> TestResult<(Endpoint, Endpoint)> {
         let server_identity = generate_simple_self_signed(vec!["classmesh.local".to_owned()])?;
         let server_certificate = CertificateDer::from(server_identity.cert);
         let server_private_key =
@@ -804,13 +837,13 @@ mod tests {
 
         let mut client_roots = RootCertStore::empty();
         client_roots.add(client_certificate.clone())?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider)
                 .build()
                 .map_err(|error| error.to_string())?;
 
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let server_certified_key = CertifiedKey::from_der(
             vec![server_certificate.clone()],
             server_private_key.into(),
@@ -821,12 +854,11 @@ mod tests {
             enrolled_server_config_with_resolver(server_resolver, verifier)?,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         )?;
-        let server_address = server.local_addr()?;
 
         let mut server_roots = RootCertStore::empty();
         server_roots.add(server_certificate)?;
 
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let certified_key = CertifiedKey::from_der(
             vec![client_certificate],
             client_private_key.into(),
@@ -837,17 +869,21 @@ mod tests {
         let mut client = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
         client.set_default_client_config(enrolled_client_config(server_roots, resolver)?);
 
-        let server_task = tokio::spawn(async move {
-            let connection = accept(&server).await.map_err(|error| error.to_string())?;
-            connection.close(0_u32.into(), b"mTLS test complete");
-            Ok::<Endpoint, String>(server)
-        });
+        Ok((server, client))
+    }
 
-        let connection = connect(&client, server_address, "classmesh.local").await?;
-        connection.close(0_u32.into(), b"mTLS test complete");
-        let server = server_task.await.map_err(|error| error.to_string())??;
-        server.close(0_u32.into(), b"mTLS test complete");
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enrolled_quic_accepts_verified_client_certificate() -> TestResult {
+        let (server, client) = enrolled_loopback_endpoints()?;
+        let address = server.local_addr()?;
+        let (client_connection, server_connection) = tokio::try_join!(
+            connect(&client, address, "classmesh.local"),
+            accept(&server)
+        )?;
+        client_connection.close(0_u32.into(), b"mTLS test complete");
+        server_connection.closed().await;
         client.wait_idle().await;
+        server.wait_idle().await;
         Ok(())
     }
 
@@ -862,7 +898,7 @@ mod tests {
         let trusted_client_certificate = CertificateDer::from(trusted_client.cert);
         let mut client_roots = RootCertStore::empty();
         client_roots.add(trusted_client_certificate)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider)
                 .build()
@@ -908,7 +944,7 @@ mod tests {
 
         let mut client_roots = RootCertStore::empty();
         client_roots.add(trusted_client_certificate)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider)
                 .build()
@@ -926,7 +962,7 @@ mod tests {
 
         let mut server_roots = RootCertStore::empty();
         server_roots.add(server_certificate)?;
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let certified_key = CertifiedKey::from_der(
             vec![untrusted_client_certificate],
             untrusted_client_private_key.into(),
@@ -943,6 +979,29 @@ mod tests {
             connection.close(0_u32.into(), b"server rejected untrusted client identity");
         }
         Ok(())
+    }
+
+    #[test]
+    fn reconnect_classifies_network_loss_and_explicit_service_retirement_only() {
+        let application_close = |code: u32| {
+            ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: code.into(),
+                reason: Default::default(),
+            })
+        };
+        assert!(ControlTransportError::Connection(ConnectionError::Reset).can_reconnect());
+        assert!(ControlTransportError::Connection(ConnectionError::TimedOut).can_reconnect());
+        assert!(
+            ControlTransportError::Connection(application_close(SERVICE_RECONNECT_CODE))
+                .can_reconnect()
+        );
+        assert!(!ControlTransportError::Connection(application_close(0_u32)).can_reconnect());
+        assert!(
+            !ControlTransportError::Connection(ConnectionError::VersionMismatch).can_reconnect()
+        );
+        assert!(
+            !ControlTransportError::Transport("spoofed disconnect reason".into()).can_reconnect()
+        );
     }
 
     #[test]

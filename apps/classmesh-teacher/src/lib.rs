@@ -1,11 +1,25 @@
 pub mod classroom_grid;
 pub mod classroom_view;
+pub mod connected_command;
+#[cfg(windows)]
+pub mod connected_runtime;
+#[cfg(windows)]
+pub mod connected_ui_launcher;
 pub mod device_diagnostics;
 pub mod focus_view;
+#[cfg(windows)]
+mod installed_presentation;
+#[cfg(any(windows, test))]
+mod installed_recovery;
 pub mod monitoring;
 pub mod monitoring_promotion;
+#[cfg(any(windows, test))]
+mod presentation_control;
+#[cfg(any(windows, test))]
+mod presentation_retirement;
 pub mod presentation_view;
 pub mod receiver_playback_diagnostics;
+pub mod receiver_playback_session;
 pub mod receiver_playback_ui;
 #[cfg(windows)]
 pub mod ui_actions;
@@ -266,6 +280,29 @@ impl TeacherVideoEngineLifecycle {
         active
             .runtime
             .process_frame(meta, frame, coordinator, authorization)
+            .map_err(TeacherVideoEngineApplyError::from)
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn reset_capture_pipeline(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.runtime.reset_pipeline();
+        }
+    }
+
+    pub(crate) fn process_frame_if_current(
+        &mut self,
+        meta: CapturedFrameMeta,
+        frame: DxgiFrame,
+        coordinator: &mut GroupMediaCoordinator,
+        authorization: &AuthorizationStore,
+        is_current: impl FnOnce() -> bool,
+    ) -> Result<Option<PresentationMulticastSendStep>, TeacherVideoEngineLifecycleError> {
+        self.active
+            .as_mut()
+            .ok_or(TeacherVideoEngineLifecycleError::NoActiveRuntime)?
+            .runtime
+            .process_frame_if_current(meta, frame, coordinator, authorization, is_current)
             .map_err(TeacherVideoEngineApplyError::from)
             .map_err(Into::into)
     }
@@ -841,3 +878,6 @@ mod tests {
         assert_eq!(directive, TeacherVideoEngineDirective::Keyframe(request));
     }
 }
+
+#[cfg(windows)]
+pub mod trusted_startup;

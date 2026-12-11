@@ -1,3 +1,143 @@
+## Unified Windows integration checkpoint — 2026-12-07
+
+Use the single candidate against `main` at
+`0559455700196bdc54922be764b4539337ee18dc`. The runtime tree comes from
+[#818](https://github.com/faariis7/ClassMesh/pull/818) at
+`fbd8f61c585a04b17c23a64ef600ebd38aae5ab7`. Git ancestry includes #810,
+#811, #812, #813 and #815. The follow-up changes only documentation.
+
+- #814's two behaviors are covered on the established Service route. The
+  route delivers authentic correlated initial and terminal replies within
+  one completion budget, cancels on pre-commit admission expiry and retires
+  after an unknown committed outcome. Retiring the route does not undo a
+  committed operation; a reconnect does not authorize replay. #814's
+  ARM64 Service run and isolated elevated ACL check remain historical
+  evidence for that branch. [Original #814 evidence](https://github.com/faariis7/ClassMesh/blob/6ad1ce9e9172da9923f77109c5247bd7e053206d/docs/TEACHER_RESULT_DEADLINE.md)
+- #816's baseline and runbook are retained in the [work plan](WORK_PLAN.md)
+  and [Azure qualification procedure](WINDOWS_AZURE_EVALUATION.md). The
+  old direct-main Clippy failure is reproduced on main with Rustls 0.23.48.
+  The unified workspace and fuzz locks select 0.23.46. Provider selection,
+  the warnings-denied lint and the audit policy remain in force. [#816 CI](https://github.com/faariis7/ClassMesh/actions/runs/47699245533)
+- Use Preview 0.0.3031 only with evidence for the exact #818 source. Windows
+  Build and Portable Rust passed in run 47702562801, attempt 1. Artifact
+  16011146152 verified all 51 files and six SBOMs against the authenticated
+  job's receipt pin. Archive SHA-256
+  `3eeed3d82f84e5e3117f8b90e32dd3f6866e486ac2593ad756fb271e564244f9`.
+  Receipt SHA-256
+  `45c528bc4ec6ef34666b351d7762e82be1dbb8a4f37e0ac81ab52f4a8f79cd7f`.
+  [CI run](https://github.com/faariis7/ClassMesh/actions/runs/47702562801)
+- #818 direct full-history Gitleaks and CodeQL passed. The eight earlier
+  fingerprints are per-occurrence dispositions for independently checked
+  synthetic fixtures. Windows and Portable CI, RustSec, CodeQL, Gitleaks,
+  fuzz and artifact verification must be attributed to their exact source.
+  [Finding dispositions](evidence/GITLEAKS_HISTORICAL_FINDINGS_2026-12-05.md)
+- VM1 ran 18/18 native ARM64 Service route regressions and the isolated
+  synthetic Registry/DPAPI coherence proof. The proof confirmed recovery
+  after transaction interruption and filtered-user denial, then confirmed
+  deletion of its own Registry key and checkpoint files. It did not reboot
+  the guest. The Service regressions use loopback mTLS and simulated Worker
+  replies. [Native P6 procedure](COMMERCIAL_NATIVE_COHERENT_REGISTRY_LAB.md)
+
+Release approval remains with the exact-head reviewers and #688 acceptance.
+The Azure VM Agent executed native checks on #819 in x64 Session 0.
+Interactive desktop access remains unavailable. The package is unsigned.
+Protected SCM/IPC and actual
+Teacher–Student actions require the approved images, local enrollment and
+operator window. Physical video/recovery and signed MSI acceptance have
+separate procedures. Keep the previous verified artifact for rollback and
+retain protected state and release floors. [Release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
+## Independent review follow-up — 2026-12-07
+
+The completed corrections bind verifier receipt bytes, fence a queued
+Teacher interaction and clipboard read to the exact admitted Worker,
+enforce consumer admission deadlines and retire only the matching pending
+file pull when reply delivery fails. Keep #819 unified. Verify its updated
+head on Windows, Portable Rust and the security workflows. Ask for a complete
+independent pass against main after reviewing the corrected paths.
+Preview 0.0.3032 belongs to the earlier #819 baseline. [Unified PR](https://github.com/faariis7/ClassMesh/pull/819)
+
+Worker retirement discards the old focused capture and requires a fresh
+authorized start. Input ownership remains fenced while cleanup is applied to
+the original Worker. Inbox idle expiry advances only when more file bytes
+are accepted. See the runtime corrections and current qualification limits
+in [Implementation status](IMPLEMENTATION_STATUS.md).
+
+## Final Windows integration handoff
+
+Use the advanced qualification procedure for the extended QUIC measurements
+and for recording locked-file, low-space and interrupted-upgrade outcomes on
+a disposable Windows x64 guest. See the separate commercial handoff contract
+before adopting the synthetic stack. [Advanced qualification](WINDOWS_ADVANCED_QUALIFICATION.md)
+[Commercial integration contract](COMMERCIAL_TEACHER_SERVICE_CONTRACT.md)
+
+Start from the single release integration candidate. Use the hosted Windows kit receipt and exact CI/CodeQL/RustSec/fuzz results. Keep M2 approvals scoped to the specific signed images and owner window. The other milestone PRs document review and historical lab evidence. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
+Use the qualification logs from Draft #781 for fresh, repair, upgrade and uninstall refusal while the hosted runner owns the stopped, disabled Service fixture. Each case saves verbose MSI output and a before/after JSON record. For Stable qualification, obtain both managed Authenticode pins and the separate CMS pin. Reserve VM1 for independently approved exact images and the current owner window.
+
+## Windows M5 handoff
+
+- Parent is M4 Draft [#779](https://github.com/faariis7/ClassMesh/pull/779) at `5dc025ef1474b08ff9f630bcb66d98bd8ecbd9c9`.
+- CI publishes explicit unsigned Preview installer artifacts and separate native qualification logs. Check the run for the exact PR head before recording hashes or outcomes.
+- The Student MSI stages the same-run protected Service and provisioner plus the indexed Worker. Use the existing protected enrollment and SCM guards for actual activation.
+- Follow the [M5 installer and qualification guide](WINDOWS_M5_INSTALLER.md) on a separate disposable Windows x64 environment. Keep active M2 resources outside the run.
+- See the [commercial deployment foundation](COMMERCIAL_DEPLOYMENT_FOUNDATION.md) for proposed offline entitlement and diagnostics boundaries.
+
+## Installed M4 handoff
+
+Use the separate M4 candidate stacked on Draft #778. Confirm the exact Windows
+artifacts and protected M2 prerequisites before testing. The installed Teacher
+uses a fresh authenticated session and explicit new Start after an interrupted
+presentation. Verify both transports and record the native restart, sleep,
+lock, expiration and leak evidence. The earlier VM1 baseline remains evidence
+about its own signed revision. Follow the
+[M4 runtime qualification](M4_RUNTIME_RECOVERY_QUALIFICATION.md).
+
+## Trusted Teacher startup handoff
+
+Resume from the unified Draft PR #776. The Windows executable and read-only
+probe use the exact same authenticated producer. The independent signer and
+candidate policy tools ship in the Phase 6F lab artifact. Do not register
+Service, publish protected Windows state or approve a production signer outside
+an explicit owner-approved scope. See the
+[Teacher lab procedure](../tools/classmesh-lab/WINDOWS_TEACHER_LIVE.md).
+
+VM1 cleanup was verified on 2026-11-26. The exact signed `353c38a8` images
+reached protected LocalSystem Service and enrolled Teacher QUIC. The next
+runtime regression is a positive Service-token check by the ordinary Worker
+in Session 1. The native probe returned Win32 error 5 opening the exact
+Service process. Keep Session 0, pipe PID, liveness and LocalSystem checks
+when correcting that path. See the
+[VM1 run record](WINDOWS_RUNTIME_PLAN.md#protected-vm1-run--2026-11-26).
+
+## Installed Teacher presentation handoff
+
+Use [Draft PR #778](https://github.com/faariis7/ClassMesh/pull/778) to qualify
+protected Unicast and Multicast. The existing protected Service, Worker IPC
+and transport wire contracts supply the receiver and acknowledgments.
+The shared sender implementation in `presentation_multicast_send.rs` now
+offers a Unicast-only constructor used by the installed Teacher. Coordinate
+its review with [Draft #776](https://github.com/faariis7/ClassMesh/pull/776)
+when bringing #778 into the unified candidate. Read the
+[two-host procedure](M3_INSTALLED_PRESENTATION_QUALIFICATION.md) for required
+provisioning, native status checks, refusal/restart evidence and separate
+software-decode smoke scope.
+
+## Unified RC follow-up — 2026-11-25
+
+Resume from [#776](https://github.com/faariis7/ClassMesh/pull/776) and refresh
+its live SHA and checks. #777 is the Service/SCM source. Continue integration
+work on #776 and keep the source branches intact. The committed start timeout,
+Worker fence and exact key lease are in the Service dispatch loop. Targeted native
+regressions use `cargo test --locked -p classmesh-service presentation`.
+
+The x64 qualification package is unsigned; record source SHA, attempt and hashes
+before using it. Use the [Windows runtime](WINDOWS_RUNTIME_PLAN.md),
+[M3 hardware](M3_ASYNC_H264_HARDWARE_QUALIFICATION.md) and
+[dependency audit](RUST_DEPENDENCY_AUDIT.md) guides. Leave #688 open until the
+authorized physical/runtime evidence is recorded. Independent trust and release
+sign-off remain with the corresponding owners.
+
 # ClassMesh Agent Handoff
 
 ## ASTRA WORK HANDOFF — 2026-10-31 create-only release signing

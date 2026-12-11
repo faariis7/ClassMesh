@@ -62,6 +62,10 @@ fn checkpoint(token: &str, kid: &str, key: &[u8]) -> GrantCheckpoint {
     cp
 }
 fn time(device: &str) -> TimeCheckpoint {
+    time_with_request_delay(device, 0)
+}
+
+fn time_with_request_delay(device: &str, delay_ms: u64) -> TimeCheckpoint {
     let rng = SystemRandom::new();
     let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let signer =
@@ -86,11 +90,63 @@ fn time(device: &str) -> TimeCheckpoint {
             device,
             challenge: CHALLENGE,
             boot: BOOT,
-            sent_ms: 1000,
+            sent_ms: 1000 - delay_ms,
             received_ms: 1000,
         },
     )
     .unwrap()
+}
+
+#[test]
+fn retained_renewal_waits_for_the_conservative_issuance_boundary() {
+    use classmesh_security::commercial_retained_state::{
+        TestRetainedTimeAdvance, prepare_test_retained_update,
+    };
+    let fixture = fixture();
+    let key = key(&fixture);
+    let kid = fixture["kid"].as_str().unwrap();
+    let initial = token(&fixture, "initial");
+    let renewed = token(&fixture, "renewed");
+    let clock = time_with_request_delay(SCOPE, 900);
+    let grant = checkpoint(&initial, kid, &key);
+    let committed = encode_test_retained_state(2, &initial, &grant, &clock, identity()).unwrap();
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, &committed).unwrap();
+    let evidence = TestRetainedSession {
+        identity: identity(),
+        grant_kid: kid,
+        grant_key: &key,
+        reference: Some(&reference),
+        primary: Some(BlobSlot {
+            generation: 2,
+            bytes: &committed,
+        }),
+        staged: None,
+        boot: BOOT,
+        tick_ms: 100_999,
+    };
+    let decode = |_: &str, bytes: &[u8]| Some(Zeroizing::new(bytes.to_vec()));
+    let advance = |session| {
+        prepare_test_retained_update(session, &renewed, TestRetainedTimeAdvance::Observe, decode)
+    };
+    assert!(advance(evidence).is_err());
+    assert_eq!(
+        evaluate_test_retained_session(
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            evidence,
+            decode
+        ),
+        LocalDecision::Allow
+    );
+    assert_eq!(
+        advance(TestRetainedSession {
+            tick_ms: 101_000,
+            ..evidence
+        })
+        .unwrap()
+        .generation(),
+        3
+    );
 }
 
 #[test]
@@ -509,10 +565,14 @@ fn prepared_refresh_requires_signed_fresh_anchor_bound_to_current_context() {
     let cp = checkpoint(&old, kid, &key);
     let clock = time(SCOPE).observe(BOOT, 101000).unwrap();
     let bytes = encode_test_retained_state(2, &old, &cp, &clock, identity()).unwrap();
-    let reference = ProtectedReference::for_candidate(SCOPE, 2, &bytes).unwrap();
+    let encoded = std::str::from_utf8(&bytes).unwrap();
+    let time_field = format!(",\"anchor_server_time\":{NOW}");
+    assert_eq!(encoded.matches(&time_field).count(), 1);
+    let legacy_bytes = Zeroizing::new(encoded.replacen(&time_field, "", 1).into_bytes());
+    let reference = ProtectedReference::for_candidate(SCOPE, 2, &legacy_bytes).unwrap();
     let slot = BlobSlot {
         generation: 2,
-        bytes: &bytes,
+        bytes: &legacy_bytes,
     };
     let new_boot = "33333333-3333-4333-8333-333333333333";
     let new_challenge = "44444444-4444-4444-8444-444444444444";
@@ -526,6 +586,25 @@ fn prepared_refresh_requires_signed_fresh_anchor_bound_to_current_context() {
         boot: new_boot,
         tick_ms: 1000,
     };
+    let legacy_on_original_boot = TestRetainedSession {
+        boot: BOOT,
+        tick_ms: 101000,
+        ..e
+    };
+    for (intent, decision) in [
+        (SessionIntent::StartNew, LocalDecision::Deny),
+        (SessionIntent::StopOrCleanup, LocalDecision::Allow),
+    ] {
+        assert_eq!(
+            evaluate_test_retained_session(
+                LocalDecision::Allow,
+                intent,
+                legacy_on_original_boot,
+                |_, bytes| Some(Zeroizing::new(bytes.to_vec())),
+            ),
+            decision
+        );
+    }
     let rng = SystemRandom::new();
     let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let signer =
@@ -661,6 +740,56 @@ fn prepared_refresh_requires_signed_fresh_anchor_bound_to_current_context() {
         ),
         LocalDecision::Deny
     );
+    let same_boot_clock = time_with_request_delay(SCOPE, 900);
+    let same_boot_bytes =
+        encode_test_retained_state(2, &old, &cp, &same_boot_clock, identity()).unwrap();
+    let same_boot_ref = ProtectedReference::for_candidate(SCOPE, 2, &same_boot_bytes).unwrap();
+    let delayed_request = TimeRequest {
+        boot: BOOT,
+        sent_ms: 99_000,
+        received_ms: 101_000,
+        ..request
+    };
+    let same_boot = TestRetainedSession {
+        reference: Some(&same_boot_ref),
+        primary: Some(BlobSlot {
+            generation: 2,
+            bytes: &same_boot_bytes,
+        }),
+        boot: BOOT,
+        tick_ms: delayed_request.received_ms,
+        ..e
+    };
+    let renewed = prepare_test_retained_update(
+        same_boot,
+        &next,
+        TestRetainedTimeAdvance::Refresh {
+            token: &stale,
+            kid: time_kid,
+            key: signer.public_key().as_ref(),
+            request: delayed_request,
+        },
+        decode,
+    )
+    .expect("the same-boot time evidence already proves issuance at the response tick");
+    let renewed_ref = ProtectedReference::for_candidate(SCOPE, 3, renewed.plaintext()).unwrap();
+    assert_eq!(
+        evaluate_test_retained_session(
+            LocalDecision::Allow,
+            SessionIntent::StartNew,
+            TestRetainedSession {
+                reference: Some(&renewed_ref),
+                primary: Some(BlobSlot {
+                    generation: 3,
+                    bytes: renewed.plaintext(),
+                }),
+                ..same_boot
+            },
+            decode
+        ),
+        LocalDecision::Allow
+    );
+
     let max =
         encode_test_retained_state(9_007_199_254_740_991, &old, &cp, &clock, identity()).unwrap();
     let max_ref = ProtectedReference::for_candidate(SCOPE, 9_007_199_254_740_991, &max).unwrap();

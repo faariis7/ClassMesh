@@ -10,8 +10,8 @@ classmesh-core = { path = "../classmesh-core" }
 classmesh-protocol = { path = "../classmesh-protocol" }
 classmesh-security = { path = "../classmesh-security" }
 prost = "0.14.4"
-quinn = "0.11.12"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+quinn.workspace = true
+rustls.workspace = true
 sha2 = "0.10.9"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 zeroize = "1.8"
@@ -19,7 +19,9 @@ zeroize = "1.8"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 
 [dev-dependencies]
+classmesh-network = { path = "../classmesh-network" }
 classmesh-video = { path = "../classmesh-video" }
+tokio = { version = "1", features = ["sync"] }
 
 [lints]
 workspace = true

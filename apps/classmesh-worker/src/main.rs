@@ -1,10 +1,294 @@
 #[cfg(windows)]
+mod service_token;
+#[cfg(windows)]
 mod telemetry_native;
 
 #[cfg(windows)]
 const WORKER_IPC_EVENT_QUEUE_CAPACITY: usize = 128;
 #[cfg(windows)]
 const PRESENTATION_RECEIVE_DRAIN_LIMIT: usize = 8;
+
+#[cfg(windows)]
+struct TeacherInteractionReplay {
+    entries: std::collections::VecDeque<(
+        (u64, u64),
+        classmesh_protocol::control_wire::TeacherInteractionRequest,
+        classmesh_protocol::control_wire::TeacherInteractionResult,
+    )>,
+}
+
+#[cfg(windows)]
+impl TeacherInteractionReplay {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn lookup(
+        &self,
+        session_id: u64,
+        request_id: u64,
+        request: &classmesh_protocol::control_wire::TeacherInteractionRequest,
+    ) -> Result<Option<classmesh_protocol::control_wire::TeacherInteractionResult>, &'static str>
+    {
+        match self
+            .entries
+            .iter()
+            .find(|(key, _, _)| *key == (session_id, request_id))
+        {
+            Some((_, prior, result)) if prior == request => Ok(Some(result.clone())),
+            Some(_) => Err("worker.teacher_interaction.replay_payload_mismatch"),
+            None => Ok(None),
+        }
+    }
+
+    fn has_replay_capacity(&self) -> bool {
+        use classmesh_protocol::control_wire::TeacherInteractionState;
+        self.entries.len() < 128
+            || self
+                .entries
+                .iter()
+                .any(|(_, _, result)| result.state != TeacherInteractionState::Accepted as i32)
+    }
+
+    fn record(
+        &mut self,
+        session_id: u64,
+        request_id: u64,
+        request: classmesh_protocol::control_wire::TeacherInteractionRequest,
+        result: classmesh_protocol::control_wire::TeacherInteractionResult,
+    ) {
+        const MAX_REPLAY_ENTRIES: usize = 128;
+        if self.entries.len() == MAX_REPLAY_ENTRIES {
+            // A pending WTS confirmation must remain addressable until its
+            // terminal result arrives. Evict a terminal entry instead.
+            use classmesh_protocol::control_wire::TeacherInteractionState;
+            let evict = self
+                .entries
+                .iter()
+                .position(|(_, _, prior)| prior.state != TeacherInteractionState::Accepted as i32);
+            if let Some(index) = evict {
+                self.entries.remove(index);
+            } else {
+                // Fail closed: never discard an in-flight replay binding.
+                return;
+            }
+        }
+        self.entries
+            .push_back(((session_id, request_id), request, result));
+    }
+
+    /// Update an existing accepted request only when a real terminal result
+    /// from the bound background confirmation operation is available.
+    fn finalize(
+        &mut self,
+        control_session_id: u64,
+        request_id: u64,
+        result: classmesh_protocol::control_wire::TeacherInteractionResult,
+    ) -> bool {
+        use classmesh_protocol::control_wire::TeacherInteractionState;
+        let Some((_, _, previous)) = self
+            .entries
+            .iter_mut()
+            .find(|(key, _, _)| *key == (control_session_id, request_id))
+        else {
+            return false;
+        };
+        if previous.state != TeacherInteractionState::Accepted as i32
+            || result.kind != previous.kind
+            || !matches!(
+                TeacherInteractionState::try_from(result.state),
+                Ok(TeacherInteractionState::Completed
+                    | TeacherInteractionState::Rejected
+                    | TeacherInteractionState::Failed)
+            )
+            || classmesh_protocol::teacher_interaction::validate_result(&result).is_err()
+        {
+            return false;
+        }
+        *previous = result;
+        true
+    }
+}
+
+/// One bounded, off-IPC-thread Windows message acknowledgement. The only
+/// completion source is the actual blocking WTS API response; the Worker main
+/// loop remains the sole writer to the privileged Service pipe.
+#[cfg(windows)]
+struct TeacherMessageConfirmationRuntime {
+    pending: Option<PendingTeacherMessage>,
+    // Retain ownership after a deadline: the Win32 dialog may still be alive.
+    confirmation_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+struct PendingTeacherMessage {
+    process_id: u32,
+    session_id: u32,
+    control_session_id: u64,
+    request_id: u64,
+    started: std::time::Instant,
+    // An isolated receiver per request prevents a late result from a timed-out
+    // dialog from occupying the next authenticated command's one-slot queue.
+    rx: std::sync::mpsc::Receiver<classmesh_windows_runtime::ipc::WorkerTeacherInteractionResult>,
+}
+
+#[cfg(windows)]
+impl TeacherMessageConfirmationRuntime {
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(13);
+
+    fn new() -> Self {
+        Self {
+            pending: None,
+            confirmation_thread: None,
+        }
+    }
+
+    fn start<F>(
+        &mut self,
+        process_id: u32,
+        session_id: u32,
+        control_session_id: u64,
+        request_id: u64,
+        confirm: F,
+    ) -> Result<(), &'static str>
+    where
+        F: FnOnce() -> Result<(), classmesh_win32::TeacherInteractionExecutionError>
+            + Send
+            + 'static,
+    {
+        if self.pending.is_some() {
+            return Err("teacher_interaction.message_busy");
+        }
+        // A timed-out WTS call is not necessarily terminated. Never open a
+        // second dialog until the previous native call has actually returned.
+        if self
+            .confirmation_thread
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return Err("teacher_interaction.message_busy");
+        }
+        if let Some(task) = self.confirmation_thread.take() {
+            let _ = task.join();
+        }
+        if session_id == 0 || control_session_id == 0 || request_id == 0 {
+            return Err("teacher_interaction.invalid_binding");
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let task = std::thread::Builder::new()
+            .name("classmesh-message-confirm".to_owned())
+            .spawn(move || {
+                use classmesh_protocol::control_wire::{
+                    TeacherInteractionKind, TeacherInteractionResult, TeacherInteractionState,
+                };
+                let (state, diagnostic) = match confirm() {
+                    Ok(()) => (TeacherInteractionState::Completed, String::new()),
+                    Err(error) => (
+                        TeacherInteractionState::Failed,
+                        error.diagnostic_code().to_owned(),
+                    ),
+                };
+                // Never write the privileged Service pipe from this thread.
+                // The receiver in the authenticated Worker IPC loop validates
+                // this correlation again before any resulting pipe write.
+                let _ = tx.try_send(
+                    classmesh_windows_runtime::ipc::WorkerTeacherInteractionResult {
+                        process_id,
+                        session_id,
+                        control_session_id,
+                        request_id,
+                        result: TeacherInteractionResult {
+                            kind: TeacherInteractionKind::Message as i32,
+                            state: state as i32,
+                            diagnostic,
+                        },
+                    },
+                );
+            })
+            .map_err(|_| "teacher_interaction.confirmation_thread_unavailable")?;
+        self.confirmation_thread = Some(task);
+        self.pending = Some(PendingTeacherMessage {
+            process_id,
+            session_id,
+            control_session_id,
+            request_id,
+            started: std::time::Instant::now(),
+            rx,
+        });
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Option<classmesh_windows_runtime::ipc::WorkerTeacherInteractionResult> {
+        use classmesh_protocol::control_wire::{
+            TeacherInteractionKind, TeacherInteractionResult, TeacherInteractionState,
+        };
+        let pending = self.pending.as_ref()?;
+        let (process_id, session_id, session, request) = (
+            pending.process_id,
+            pending.session_id,
+            pending.control_session_id,
+            pending.request_id,
+        );
+        // The absolute bound applies even when a success is already queued:
+        // a stalled IPC loop must never forward stale Completed after expiry.
+        if pending.started.elapsed() >= Self::MAX_WAIT {
+            self.pending = None;
+            return Some(
+                classmesh_windows_runtime::ipc::WorkerTeacherInteractionResult {
+                    process_id,
+                    session_id,
+                    control_session_id: session,
+                    request_id: request,
+                    result: TeacherInteractionResult {
+                        kind: TeacherInteractionKind::Message as i32,
+                        state: TeacherInteractionState::Failed as i32,
+                        diagnostic: "teacher_interaction.confirmation_unavailable".to_owned(),
+                    },
+                },
+            );
+        }
+        match pending.rx.try_recv() {
+            Ok(result)
+                if (
+                    result.process_id,
+                    result.session_id,
+                    result.control_session_id,
+                    result.request_id,
+                ) == (process_id, session_id, session, request) =>
+            {
+                self.pending = None;
+                Some(result)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty)
+                if pending.started.elapsed() < Self::MAX_WAIT =>
+            {
+                None
+            }
+            Err(_) | Ok(_) => {
+                // A bounded timeout, disconnected/panicking task or impossible
+                // internal binding mismatch produces a *failed* result only.
+                // Its per-request channel is dropped; delayed responses cannot
+                // contaminate the next Teacher request.
+                self.pending = None;
+                Some(
+                    classmesh_windows_runtime::ipc::WorkerTeacherInteractionResult {
+                        process_id,
+                        session_id,
+                        control_session_id: session,
+                        request_id: request,
+                        result: TeacherInteractionResult {
+                            kind: TeacherInteractionKind::Message as i32,
+                            state: TeacherInteractionState::Failed as i32,
+                            diagnostic: "teacher_interaction.confirmation_unavailable".to_owned(),
+                        },
+                    },
+                )
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -40,7 +324,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let pipe_name = parse_pipe_name(&args)?;
-    let pipe = NamedPipeClient::connect(&pipe_name, Duration::from_secs(5))?;
+    let pipe = NamedPipeClient::connect_worker(&pipe_name, Duration::from_secs(5))?;
+    let service = service_token::VerifiedService::authenticate(&pipe)?;
+    let primary_service_pid = service.pid();
     let hello = IpcFrame::worker_hello(std::process::id(), actual_session)
         .encode()
         .map_err(ipc_frame_error)?;
@@ -48,18 +334,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ready = read_one_frame(&pipe)?;
     match ready.message().map_err(ipc_message_error)? {
-        IpcMessage::ServiceReady => {
-            eprintln!("ClassMesh Worker IPC peer validated by Service");
-        }
+        IpcMessage::ServiceReady => {}
         other => {
             return Err(format!("unexpected IPC handshake message: {other:?}").into());
         }
     }
 
-    // Pin the original privileged control pipe's native Service PID before
-    // considering any optional diagnostic grant. Worker report bytes and
-    // the secondary telemetry address are not Service authentication.
-    let primary_service_pid = pipe.server_process_id()?;
+    service.recheck(&pipe)?;
+    drop(service);
+    eprintln!(
+        "ClassMesh Worker IPC ServiceReady received; protected pipe, live Session 0 PID and LocalSystem token verified"
+    );
     let (event_tx, event_rx) = mpsc::sync_channel(WORKER_IPC_EVENT_QUEUE_CAPACITY);
     let reader_pipe = pipe.try_clone()?;
     let _ipc_thread = spawn_ipc_reader(reader_pipe, event_tx);
@@ -97,6 +382,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut captured_frames = 0_u64;
     let mut input_injector = InputInjector::default();
     let mut workstation_locker = Win32WorkstationLocker;
+    let mut teacher_interaction_replay = TeacherInteractionReplay::new();
+    let mut teacher_message_confirmation = TeacherMessageConfirmationRuntime::new();
     let mut teacher_message_presenter = Win32TeacherMessagePresenter;
     let mut open_target_launcher = Win32OpenTargetLauncher;
     let mut group_media_keys =
@@ -112,6 +399,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     > = None;
     let mut presentation_keyframe_request_retry =
         classmesh_worker::presentation_keyframe_retry::PresentationKeyframeRetry::default();
+    // UDP assembly hints are not yet authenticated; do not reset their
+    // keyframe rate limit when an unrelated valid frame is decoded.
+    let mut presentation_assembly_keyframe_retry =
+        classmesh_worker::presentation_keyframe_retry::PresentationKeyframeRetry::default();
     let mut presentation_silence =
         classmesh_worker::presentation_keyframe_retry::PresentationKeyframeSilence::default();
     let mut presentation_delivery_telemetry =
@@ -119,14 +410,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut native_telemetry_sender: Option<telemetry_native::BestEffortReceiverSender> = None;
 
     loop {
+        // Before publishing readiness or touching capture/media state, reject a
+        // pipe peer that vanished or changed while the previous tick was idle.
+        // The post-wait check below still protects event dispatch after blocking.
+        let pre_tick_peer = (|| -> Result<bool, Box<dyn std::error::Error>> {
+            Ok(pipe.server_process_id()? == primary_service_pid && pipe.server_session_id()? == 0)
+        })();
+        match pre_tick_peer {
+            Ok(true) => {}
+            Ok(false) => {
+                release_tracked_input(&mut input_injector);
+                return Err("Worker IPC server identity changed before media tick".into());
+            }
+            Err(error) => {
+                release_tracked_input(&mut input_injector);
+                return Err(format!(
+                    "Worker IPC server identity query failed before media tick: {error}"
+                )
+                .into());
+            }
+        }
+        // The main Worker IPC thread alone forwards a REAL terminal result.
+        // The bounded Win32 confirmation task never writes the privileged
+        // Service pipe or blocks desktop capture and session continuity.
+        if let Some(terminal) = teacher_message_confirmation.poll() {
+            if terminal.process_id == std::process::id()
+                && terminal.session_id == actual_session
+                && teacher_interaction_replay.finalize(
+                    terminal.control_session_id,
+                    terminal.request_id,
+                    terminal.result.clone(),
+                )
+            {
+                let frame =
+                    classmesh_windows_runtime::ipc::IpcFrame::worker_teacher_interaction_result(
+                        &terminal,
+                    )
+                    .map_err(ipc_message_error)?;
+                pipe.write_all(&frame.encode().map_err(ipc_frame_error)?)?;
+            } else {
+                eprintln!("ClassMesh Worker ignored misbound message confirmation");
+            }
+        }
+
         // Reconcile the Service-visible readiness from actual capture ownership
         // after every event, including SuspendMedia and failed backend paths.
         // A stale true must not survive a dropped DXGI capture.
-        update_worker_capture_readiness(
+        if let Err(error) = update_worker_capture_readiness(
             &mut runtime_capabilities,
             capture.as_ref().map(|active| active.state()),
             |next| publish_worker_capabilities(&pipe, std::process::id(), actual_session, next),
-        )?;
+        ) {
+            // A failed capability publish ends the trusted IPC loop. Do not
+            // leave remote keys or mouse buttons held while unwinding.
+            release_tracked_input(&mut input_injector);
+            return Err(error);
+        }
         let now = Instant::now();
         let mut wait = if capture.is_some() {
             capture_due
@@ -143,17 +482,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             wait = wait.min(Duration::from_millis(10));
         }
 
-        match event_rx.recv_timeout(wait) {
+        let next_event = event_rx.recv_timeout(wait);
+        // Check even on receive timeout: media capture, rendering and outbound
+        // telemetry continue without inbound events. A vanished/replaced pipe
+        // peer must not leave those paths running indefinitely.
+        // This remains a continuity check, not LocalSystem authorization.
+        {
+            // A failed native identity query is also a lost trust boundary.
+            // Release held keys/buttons before returning its error; `?` here
+            // would exit without releasing remote input.
+            let peer_identity = (|| -> Result<bool, Box<dyn std::error::Error>> {
+                Ok(pipe.server_process_id()? == primary_service_pid
+                    && pipe.server_session_id()? == 0)
+            })();
+            match peer_identity {
+                Ok(true) => {}
+                Ok(false) => {
+                    release_tracked_input(&mut input_injector);
+                    return Err("Worker IPC server identity changed before event dispatch".into());
+                }
+                Err(error) => {
+                    release_tracked_input(&mut input_injector);
+                    return Err(format!("Worker IPC server identity query failed: {error}").into());
+                }
+            }
+        }
+        match next_event {
             Ok(WorkerEvent::Control(command)) => match command {
                 classmesh_windows_runtime::ipc::IpcControlCommand::SuspendMedia => {
+                    group_media_keys.suspend_presentation();
+                    presentation_multicast = None;
+                    presentation_unicast = None;
+                    presentation_decode = None;
+                    native_telemetry_sender = None;
+                    presentation_keyframe_request_retry.reset();
+                    presentation_assembly_keyframe_retry.reset();
+                    presentation_silence.reset();
+                    presentation_delivery_telemetry.reset();
                     release_tracked_input(&mut input_injector);
                     capture = None;
                     encoder_benchmark = None;
                     encoder_cache_query_pending = false;
                     encoder_cache_checked = false;
-                    if let Some(stream) = active_udp_stream.as_mut() {
-                        stream.reset_pipeline();
-                    }
+                    retire_focused_capture(&mut active_focused_profile, &mut active_udp_stream);
                     capture_restart.clear();
                     eprintln!("ClassMesh Worker DXGI capture suspended by Service");
                     continue;
@@ -161,6 +532,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 classmesh_windows_runtime::ipc::IpcControlCommand::ResumeMedia => {
                     // A release attempted during lock/secure-desktop may have been blocked.
                     // Retry once the interactive desktop is active again before accepting input.
+                    group_media_keys.resume_presentation();
                     release_tracked_input(&mut input_injector);
                     capture_restart.clear();
                     encoder_cache_query_pending = false;
@@ -193,8 +565,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 classmesh_windows_runtime::ipc::IpcControlCommand::ClearFocusedProfile => {
-                    active_focused_profile = None;
-                    active_udp_stream = None;
+                    retire_focused_capture(&mut active_focused_profile, &mut active_udp_stream);
                     capture_due = Instant::now();
                     eprintln!("ClassMesh Worker cleared focused media profile");
                     continue;
@@ -308,18 +679,104 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             Ok(WorkerEvent::TeacherInteraction(interaction)) => {
-                let result = match execute_teacher_interaction(
-                    actual_session,
+                let result = match teacher_interaction_replay.lookup(
+                    interaction.control_session_id,
+                    interaction.request_id,
                     &interaction.request,
-                    &mut teacher_message_presenter,
-                    &mut open_target_launcher,
                 ) {
-                    Ok(result) => result,
+                    Ok(Some(cached)) => cached,
                     Err(code) => {
+                        // Same correlation ID with different payload must never execute.
+                        eprintln!("ClassMesh Worker rejected Teacher replay: {code}");
+                        continue;
+                    }
+                    Ok(None) if !teacher_interaction_replay.has_replay_capacity() => {
                         eprintln!(
-                            "ClassMesh Worker rejected malformed Teacher interaction before execution: {code}"
+                            "ClassMesh Worker refused Teacher interaction: replay cache has only in-flight entries"
                         );
                         continue;
+                    }
+                    Ok(None) => {
+                        use classmesh_protocol::control_wire::{
+                            TeacherInteractionKind, TeacherInteractionResult,
+                            TeacherInteractionState, teacher_interaction_request,
+                        };
+                        let kind = match classmesh_protocol::teacher_interaction::validate_request(
+                            &interaction.request,
+                        ) {
+                            Ok(kind) => kind,
+                            Err(_) => {
+                                eprintln!(
+                                    "ClassMesh Worker rejected invalid Teacher interaction before execution"
+                                );
+                                continue;
+                            }
+                        };
+                        let mut should_cache = true;
+                        let executed = if teacher_message_confirmation.pending.is_some() {
+                            // Keep the first authenticated message binding in
+                            // the bounded replay cache throughout the dialog.
+                            should_cache = false;
+                            TeacherInteractionResult {
+                                kind: kind as i32,
+                                state: TeacherInteractionState::Rejected as i32,
+                                diagnostic: "teacher_interaction.message_busy".to_owned(),
+                            }
+                        } else if let Some(teacher_interaction_request::Action::Message(message)) =
+                            interaction.request.action.as_ref()
+                        {
+                            let text = message.text_utf8.clone();
+                            match teacher_message_confirmation.start(
+                                std::process::id(),
+                                actual_session,
+                                interaction.control_session_id,
+                                interaction.request_id,
+                                move || {
+                                    classmesh_win32::confirm_teacher_message(
+                                        actual_session,
+                                        &text,
+                                        10,
+                                    )
+                                },
+                            ) {
+                                Ok(()) => TeacherInteractionResult {
+                                    kind: TeacherInteractionKind::Message as i32,
+                                    state: TeacherInteractionState::Accepted as i32,
+                                    diagnostic: String::new(),
+                                },
+                                Err(code) => TeacherInteractionResult {
+                                    kind: TeacherInteractionKind::Message as i32,
+                                    state: TeacherInteractionState::Failed as i32,
+                                    diagnostic: code.to_owned(),
+                                },
+                            }
+                        } else {
+                            match execute_teacher_interaction(
+                                actual_session,
+                                &interaction.request,
+                                &mut teacher_message_presenter,
+                                &mut open_target_launcher,
+                            ) {
+                                Ok(result) => result,
+                                Err(code) => {
+                                    eprintln!(
+                                        "ClassMesh Worker rejected malformed Teacher interaction: {code}"
+                                    );
+                                    continue;
+                                }
+                            }
+                        };
+                        // A broken reply pipe cannot execute the same request
+                        // twice. The real user OK later upgrades this entry.
+                        if should_cache {
+                            teacher_interaction_replay.record(
+                                interaction.control_session_id,
+                                interaction.request_id,
+                                interaction.request.clone(),
+                                executed.clone(),
+                            );
+                        }
+                        executed
                     }
                 };
                 let result = classmesh_windows_runtime::ipc::WorkerTeacherInteractionResult {
@@ -612,6 +1069,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 presentation_delivery_telemetry.reset();
                                 if let Some(decoder) = presentation_decode.as_mut() {
                                     decoder.recover_after_loss();
+                                    if decoder.is_retired() {
+                                        presentation_multicast = None;
+                                        presentation_unicast = None;
+                                        presentation_decode = None;
+                                    }
                                 }
                             }
                             classmesh_windows_runtime::ipc::WorkerPresentationKeyInstallStatus::Installed
@@ -692,7 +1154,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     || presentation_unicast
                         .as_ref()
                         .is_some_and(|receiver| receiver.failed());
-                for _ in 0..PRESENTATION_RECEIVE_DRAIN_LIMIT {
+                'receive_media: for _ in 0..PRESENTATION_RECEIVE_DRAIN_LIMIT {
+                    if receiver_failed || decoder.is_retired() {
+                        break;
+                    }
                     let outcome = if let Some(receiver) = presentation_multicast.as_ref() {
                         receiver.try_receive()
                     } else {
@@ -706,8 +1171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let classmesh_network::multicast_receiver::ProtectedMulticastReceiveOutcome::Events(
                         batch,
                     ) = outcome
-                    {
-                        if let Some(binding) = group_media_keys.binding() {
+                        && let Some(binding) = group_media_keys.binding() {
                             let receiver_matches_binding = presentation_multicast
                                 .as_ref()
                                 .is_some_and(|receiver| receiver.matches_key_binding(binding))
@@ -718,13 +1182,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
                             for feedback in batch.feedback {
-                                publish_worker_presentation_feedback(
-                                    &pipe,
-                                    std::process::id(),
-                                    actual_session,
-                                    binding,
-                                    feedback,
-                                )?;
+                                let Some(feedback) = group_media_keys.prepare_assembly_feedback(feedback)
+                                else {
+                                    continue;
+                                };
+                                match feedback {
+                                    // Expiry is observable before SFrame verification. Cap
+                                    // requests and use the last authenticated frame ID,
+                                    // never the unauthenticated transport header's ID.
+                                    classmesh_protocol::feedback::FeedbackMessage::RequestKeyframe {
+                                        after_frame_id, ..
+                                    } => {
+                                        request_worker_presentation_keyframe_limited(
+                                            &pipe,
+                                            std::process::id(),
+                                            actual_session,
+                                            binding,
+                                            after_frame_id,
+                                            &mut presentation_assembly_keyframe_retry,
+                                        )?;
+                                    }
+                                    nack @ classmesh_protocol::feedback::FeedbackMessage::Nack { .. } => {
+                                        publish_worker_presentation_feedback(
+                                            &pipe,
+                                            std::process::id(),
+                                            actual_session,
+                                            binding,
+                                            nack,
+                                        )?;
+                                    }
+                                }
                             }
                             for frame in batch.frames {
                                 let frame_id = frame.frame_id();
@@ -735,9 +1222,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             access_unit.frame_id,
                                             Instant::now(),
                                         );
-                                        if access_unit.keyframe {
-                                            presentation_keyframe_request_retry.reset();
-                                        }
                                         match decoder.submit(&access_unit) {
                                             Ok(classmesh_worker::presentation_decode_render::PresentationDecodeStep::Decoded(batch)) => {
                                                 presentation_delivery_telemetry.accept_decoded(
@@ -780,10 +1264,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             Err(error) => {
                                                 presentation_delivery_telemetry.accept_decode_error(binding);
                                                 eprintln!(
-                                                    "ClassMesh Worker presentation decode failed on frame={}: {error}; waiting for a new keyframe",
+                                                    "ClassMesh Worker presentation decode failed on frame={}: {error}",
                                                     access_unit.frame_id
                                                 );
-                                                decoder.recover_after_loss();
+                                                if decoder.is_retired() {
+                                                    break 'receive_media;
+                                                }
                                                 request_worker_presentation_keyframe_limited(
                                                     &pipe,
                                                     std::process::id(),
@@ -795,6 +1281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
                                     }
+                                    Err(classmesh_worker::group_media_receive::WorkerGroupMediaKeyError::StaleFrameId { .. }) => {}
                                     Err(error) => {
                                         eprintln!(
                                             "ClassMesh Worker dropped unauthenticated presentation ciphertext before decode on frame={frame_id}: {error}"
@@ -803,7 +1290,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
-                    }
                 }
                 presentation_pipeline_failed = receiver_failed || !decoder.pump_window();
             } else {
@@ -834,100 +1320,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // IDR. The live event loop ticks even if receive queues are empty.
         // Requests reuse the existing bound/authorized feedback channel, and
         // the 2-second retry gate prevents a periodic recovery storm.
-        if let Some(decoder) = presentation_decode.as_ref() {
-            if let Some(binding) = group_media_keys.binding() {
-                let exact_receiver = presentation_multicast.as_ref().is_some_and(|receiver| {
-                    !receiver.failed() && receiver.matches_key_binding(binding)
-                }) ^ presentation_unicast.as_ref().is_some_and(|receiver| {
-                    !receiver.failed() && receiver.matches_key_binding(binding)
-                });
-                if exact_receiver {
-                    if let Some(after_frame_id) = presentation_silence.due(
-                        binding,
-                        Instant::now(),
-                        decoder.waiting_for_keyframe(),
-                    ) {
-                        if request_worker_presentation_keyframe_limited(
-                            &pipe,
-                            std::process::id(),
-                            actual_session,
-                            binding,
-                            after_frame_id,
-                            &mut presentation_keyframe_request_retry,
-                        )? {
-                            presentation_silence.note_request_sent(binding);
-                        }
-                    }
-                }
+        if let Some(decoder) = presentation_decode.as_ref()
+            && let Some(binding) = group_media_keys.binding()
+        {
+            let exact_receiver = presentation_multicast.as_ref().is_some_and(|receiver| {
+                !receiver.failed() && receiver.matches_key_binding(binding)
+            }) ^ presentation_unicast.as_ref().is_some_and(|receiver| {
+                !receiver.failed() && receiver.matches_key_binding(binding)
+            });
+            if exact_receiver
+                && let Some(after_frame_id) = presentation_silence.due(
+                    binding,
+                    Instant::now(),
+                    decoder.waiting_for_keyframe(),
+                )
+                && request_worker_presentation_keyframe_limited(
+                    &pipe,
+                    std::process::id(),
+                    actual_session,
+                    binding,
+                    after_frame_id,
+                    &mut presentation_keyframe_request_retry,
+                )?
+            {
+                presentation_silence.note_request_sent(binding);
             }
         }
         // Local diagnostics only: do not send unauthenticated or unversioned
         // counters across the privileged Service/Teacher IPC boundary. Queue
         // drops must come only from ONE healthy receiver matching the key epoch;
         // a stale, failed or conflicting receiver cannot publish statistics.
-        if presentation_decode.is_some() {
-            if let (Some(binding), Some(authenticated)) = (
+        if presentation_decode.is_some()
+            && let (Some(binding), Some(authenticated)) = (
                 group_media_keys.binding(),
                 group_media_keys.authentication_stats(),
-            ) {
-                let multicast_drops = presentation_multicast
-                    .as_ref()
-                    .filter(|receiver| !receiver.failed() && receiver.matches_key_binding(binding))
-                    .map(|receiver| receiver.dropped_events());
-                let unicast_drops = presentation_unicast
-                    .as_ref()
-                    .filter(|receiver| !receiver.failed() && receiver.matches_key_binding(binding))
-                    .map(|receiver| receiver.dropped_events());
-                if let Some(queue_drops) =
-                    classmesh_worker::presentation_delivery_telemetry::single_exact_receiver_queue_drops(
-                        multicast_drops,
-                        unicast_drops,
-                    )
-                {
-                    if let Some(report) = presentation_delivery_telemetry.report_if_due(
-                        Instant::now(),
-                        binding,
-                        authenticated,
-                        queue_drops,
-                    ) {
-                        // Real cumulative playback counters are encoded
-                        // only after verifying the exact installed key,
-                        // active receiver start and Service-issued lifetime.
-                        // The one-slot sender never blocks the media loop.
-                        if let Some(sender) = native_telemetry_sender.as_ref() {
-                            let active_start = presentation_multicast.as_ref()
-                                .filter(|receiver| !receiver.failed()
-                                    && receiver.matches_key_binding(binding))
+            )
+        {
+            let multicast_drops = presentation_multicast
+                .as_ref()
+                .filter(|receiver| !receiver.failed() && receiver.matches_key_binding(binding))
+                .map(|receiver| receiver.dropped_events());
+            let unicast_drops = presentation_unicast
+                .as_ref()
+                .filter(|receiver| !receiver.failed() && receiver.matches_key_binding(binding))
+                .map(|receiver| receiver.dropped_events());
+            if let Some(queue_drops) =
+                classmesh_worker::presentation_delivery_telemetry::single_exact_receiver_queue_drops(
+                    multicast_drops,
+                    unicast_drops,
+                )
+                && let Some(report) = presentation_delivery_telemetry.report_if_due(
+                    Instant::now(),
+                    binding,
+                    authenticated,
+                    queue_drops,
+                )
+            {
+                // Real cumulative playback counters are encoded
+                // only after verifying the exact installed key,
+                // active receiver start and Service-issued lifetime.
+                // The one-slot sender never blocks the media loop.
+                if let Some(sender) = native_telemetry_sender.as_ref() {
+                    let active_start = presentation_multicast
+                        .as_ref()
+                        .filter(|receiver| {
+                            !receiver.failed() && receiver.matches_key_binding(binding)
+                        })
+                        .map(|receiver| receiver.binding().request_id)
+                        .or_else(|| {
+                            presentation_unicast
+                                .as_ref()
+                                .filter(|receiver| {
+                                    !receiver.failed() && receiver.matches_key_binding(binding)
+                                })
                                 .map(|receiver| receiver.binding().request_id)
-                                .or_else(|| presentation_unicast.as_ref()
-                                    .filter(|receiver| !receiver.failed()
-                                        && receiver.matches_key_binding(binding))
-                                    .map(|receiver| receiver.binding().request_id));
-                            if sender.offer(
-                                report, binding, active_start,
-                                primary_service_pid, std::process::id(), actual_session,
-                            ).is_err() {
-                                native_telemetry_sender = None;
-                            }
-                        }
-                        let counters = report.playback_counters();
-                        eprintln!(
-                            "ClassMesh Worker local presentation playback: presentation={} stream={} epoch={} sample_sequence={} auth_opened={} auth_rejected={} decoded={} presented={} present_errors={} decode_errors={} waiting_for_keyframe={} queue_drop_events_total={}",
-                            binding.presentation_id,
-                            binding.stream_id,
-                            binding.epoch,
-                            report.sample_sequence,
-                            counters.authenticated_frames,
-                            counters.rejected_frames,
-                            counters.decoded_frames,
-                            counters.presented_frames,
-                            counters.present_errors,
-                            counters.decode_errors,
-                            counters.keyframe_waits,
-                            counters.queue_drops,
-                        );
+                        });
+                    if sender
+                        .offer(
+                            report,
+                            binding,
+                            active_start,
+                            primary_service_pid,
+                            std::process::id(),
+                            actual_session,
+                        )
+                        .is_err()
+                    {
+                        native_telemetry_sender = None;
                     }
                 }
+                let counters = report.playback_counters();
+                eprintln!(
+                    "ClassMesh Worker local presentation playback: presentation={} stream={} epoch={} sample_sequence={} auth_opened={} auth_rejected={} decoded={} presented={} present_errors={} decode_errors={} waiting_for_keyframe={} queue_drop_events_total={}",
+                    binding.presentation_id,
+                    binding.stream_id,
+                    binding.epoch,
+                    report.sample_sequence,
+                    counters.authenticated_frames,
+                    counters.rejected_frames,
+                    counters.decoded_frames,
+                    counters.presented_frames,
+                    counters.present_errors,
+                    counters.decode_errors,
+                    counters.keyframe_waits,
+                    counters.queue_drops,
+                );
             }
         }
 
@@ -969,7 +1466,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match active_capture.poll(16) {
             CaptureStep::Frame { meta, frame } => {
                 captured_frames = captured_frames.saturating_add(1);
-                if captured_frames == 1 || captured_frames % 300 == 0 {
+                if captured_frames == 1 || captured_frames.is_multiple_of(300) {
                     eprintln!(
                         "DXGI frame {}: {}x{}, accumulated={}, pointer_visible={}",
                         meta.frame_id,
@@ -1051,7 +1548,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
             }
             CaptureStep::NoFrame => {
-                capture_due = Instant::now();
+                // A quiet desktop can produce no DXGI updates for extended periods.
+                // Bound polling without blocking the authenticated IPC/control loop.
+                capture_due = next_no_frame_capture_due(active_focused_profile);
             }
             CaptureStep::RetryAfter { delay_ms, reason } => {
                 encoder_benchmark = None;
@@ -1261,12 +1760,37 @@ impl FocusedWorkerProfile {
 }
 
 #[cfg(windows)]
+fn retire_focused_capture<Stream>(
+    profile: &mut Option<FocusedWorkerProfile>,
+    stream: &mut Option<Stream>,
+) {
+    *profile = None;
+    *stream = None;
+}
+
+#[cfg(windows)]
 fn next_capture_due(profile: Option<FocusedWorkerProfile>) -> std::time::Instant {
     let now = std::time::Instant::now();
     let Some(profile) = profile else {
         return now;
     };
     now.checked_add(profile.capture_interval()).unwrap_or(now)
+}
+
+#[cfg(windows)]
+fn no_frame_poll_interval(profile: Option<FocusedWorkerProfile>) -> std::time::Duration {
+    profile
+        .map(FocusedWorkerProfile::capture_interval)
+        .unwrap_or(std::time::Duration::from_millis(16))
+}
+
+#[cfg(windows)]
+fn next_no_frame_capture_due(profile: Option<FocusedWorkerProfile>) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    let interval = no_frame_poll_interval(profile);
+    // A configured high-FPS stream still gets its requested cadence, while
+    // an idle unconfigured capture cannot spin at full CPU speed.
+    now.checked_add(interval).unwrap_or(now)
 }
 
 #[cfg(windows)]
@@ -1825,20 +2349,39 @@ fn spawn_ipc_reader(
 fn read_one_frame(
     pipe: &classmesh_win32::NamedPipeClient,
 ) -> Result<classmesh_windows_runtime::ipc::IpcFrame, Box<dyn std::error::Error>> {
-    use classmesh_windows_runtime::ipc::IpcFrameDecoder;
+    read_one_frame_from_reader(|buffer| {
+        pipe.read(buffer)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+    })
+}
 
+// Keep the handshake reader byte-exact: the next Service command may already
+// be in the byte-stream pipe, and a second decoder owns that command.
+#[cfg(any(windows, test))]
+fn read_one_frame_from_reader(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, Box<dyn std::error::Error>>,
+) -> Result<classmesh_windows_runtime::ipc::IpcFrame, Box<dyn std::error::Error>> {
+    use classmesh_windows_runtime::ipc::IpcFrameDecoder;
     let mut decoder = IpcFrameDecoder::default();
-    let mut buffer = [0_u8; 4096];
+    let mut buffer = [0_u8; 1];
     loop {
-        let read = pipe.read(&mut buffer)?;
-        if read == 0 {
+        let count = read(&mut buffer)?;
+        if count == 0 {
             return Err("ClassMesh Service IPC pipe closed during handshake".into());
         }
+        if count > buffer.len() {
+            return Err("ClassMesh Service IPC reader exceeded buffer capacity".into());
+        }
         let mut frames = decoder
-            .push_bytes(&buffer[..read])
+            .push_bytes(&buffer[..count])
             .map_err(ipc_frame_error)?;
-        if !frames.is_empty() {
-            return Ok(frames.remove(0));
+        if frames.len() > 1 {
+            return Err(
+                "ClassMesh Service sent multiple IPC frames before handshake completed".into(),
+            );
+        }
+        if let Some(frame) = frames.pop() {
+            return Ok(frame);
         }
     }
 }
@@ -1848,7 +2391,7 @@ fn capture_error(error: classmesh_capture_win::CaptureFailure) -> std::io::Error
     std::io::Error::other(format!("DXGI capture error: {error:?}"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn ipc_frame_error(error: classmesh_windows_runtime::ipc::IpcFrameError) -> std::io::Error {
     std::io::Error::other(format!("IPC frame error: {error:?}"))
 }
@@ -1888,6 +2431,22 @@ fn main() {
 #[cfg(all(test, windows))]
 mod focused_profile_tests {
     use super::*;
+
+    #[test]
+    fn suspend_retires_the_focused_profile_and_transport() {
+        let mut profile = Some(FocusedWorkerProfile {
+            stream_id: 7,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_kbps: 900,
+        });
+        let mut transport = Some(());
+        retire_focused_capture(&mut profile, &mut transport);
+        assert!(profile.is_none());
+        assert!(transport.is_none());
+        retire_focused_capture(&mut profile, &mut transport);
+    }
 
     #[test]
     fn sensitive_key_install_routes_to_dedicated_worker_event() {
@@ -2087,6 +2646,233 @@ mod focused_profile_tests {
                 },
             )),
         }
+    }
+
+    #[test]
+    fn teacher_interaction_replay_returns_original_result_and_rejects_payload_substitution() {
+        use classmesh_protocol::control_wire::{
+            TeacherInteractionKind, TeacherInteractionResult, TeacherInteractionState,
+        };
+        let mut replay = super::TeacherInteractionReplay::new();
+        let first = teacher_message_request("Lesson one");
+        let result = TeacherInteractionResult {
+            kind: TeacherInteractionKind::Message as i32,
+            state: TeacherInteractionState::Accepted as i32,
+            diagnostic: String::new(),
+        };
+        assert!(replay.lookup(77, 44, &first).unwrap().is_none());
+        replay.record(77, 44, first.clone(), result.clone());
+        assert_eq!(replay.lookup(77, 44, &first).unwrap(), Some(result));
+        assert!(
+            replay
+                .lookup(77, 44, &teacher_message_request("Different"))
+                .is_err()
+        );
+        assert!(replay.lookup(78, 44, &first).unwrap().is_none());
+        assert!(replay.lookup(77, 45, &first).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_message_binding_survives_replay_capacity_pressure() {
+        use classmesh_protocol::control_wire::{
+            TeacherInteractionKind, TeacherInteractionResult, TeacherInteractionState,
+        };
+        let mut replay = TeacherInteractionReplay::new();
+        let pending = teacher_message_request("Awaiting real WTS IDOK");
+        let accepted = TeacherInteractionResult {
+            kind: TeacherInteractionKind::Message as i32,
+            state: TeacherInteractionState::Accepted as i32,
+            diagnostic: String::new(),
+        };
+        let failed = TeacherInteractionResult {
+            kind: TeacherInteractionKind::Message as i32,
+            state: TeacherInteractionState::Failed as i32,
+            diagnostic: "failed".into(),
+        };
+        replay.record(7, 1, pending.clone(), accepted.clone());
+        for request in 2..=300 {
+            assert!(replay.has_replay_capacity());
+            replay.record(7, request, teacher_message_request("other"), failed.clone());
+        }
+        // Keep the Accepted proof available for subsequent replay-capacity
+        // checks: consuming it here made the Windows test fail to compile.
+        assert_eq!(
+            replay.lookup(7, 1, &pending).unwrap(),
+            Some(accepted.clone())
+        );
+        assert!(replay.finalize(7, 1, failed.clone()));
+        assert_eq!(replay.lookup(7, 1, &pending).unwrap(), Some(failed));
+        let mut full = TeacherInteractionReplay::new();
+        for request in 1..=128 {
+            full.record(9, request, pending.clone(), accepted.clone());
+        }
+        assert!(!full.has_replay_capacity());
+    }
+
+    #[test]
+    fn worker_confirmed_message_survives_async_wait_without_duplicate_execution() {
+        use classmesh_protocol::control_wire::{
+            TeacherInteractionKind, TeacherInteractionResult, TeacherInteractionState,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut cache = TeacherInteractionReplay::new();
+        let mut confirmations = TeacherMessageConfirmationRuntime::new();
+        let request = teacher_message_request("Respond once");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let invoked = Arc::clone(&counter);
+        let expected = (70_u64, 99_u64);
+        confirmations
+            .start(100, 7, expected.0, expected.1, move || {
+                invoked.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .expect("one confirmation thread may start");
+        let acceptance = TeacherInteractionResult {
+            kind: TeacherInteractionKind::Message as i32,
+            state: TeacherInteractionState::Accepted as i32,
+            diagnostic: String::new(),
+        };
+        cache.record(expected.0, expected.1, request.clone(), acceptance.clone());
+        assert!(
+            confirmations.start(100, 7, 70, 100, || Ok(())).is_err(),
+            "no second popup while one is active"
+        );
+        assert_eq!(
+            cache.lookup(expected.0, expected.1, &request).unwrap(),
+            Some(acceptance)
+        );
+        // Poll until the real separate thread completes; no actual OS UI is
+        // invoked by this unit test.
+        let mut terminal = None;
+        for _ in 0..100 {
+            if let Some(reply) = confirmations.poll() {
+                terminal = Some(reply);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let terminal = terminal.expect("confirmed completion must return via dedicated channel");
+        assert_eq!(terminal.control_session_id, expected.0);
+        assert_eq!(terminal.request_id, expected.1);
+        assert_eq!(terminal.session_id, 7);
+        assert_eq!(terminal.process_id, 100);
+        assert_eq!(
+            terminal.result.state,
+            TeacherInteractionState::Completed as i32
+        );
+        assert!(cache.finalize(expected.0, expected.1, terminal.result.clone()));
+        assert_eq!(
+            cache.lookup(expected.0, expected.1, &request).unwrap(),
+            Some(terminal.result)
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "request must execute once only"
+        );
+    }
+
+    #[test]
+    fn worker_message_confirmation_failure_never_becomes_completed() {
+        use classmesh_protocol::control_wire::TeacherInteractionState;
+        use classmesh_win32::TeacherInteractionExecutionError;
+        let mut confirmations = TeacherMessageConfirmationRuntime::new();
+        confirmations
+            .start(200, 8, 71, 101, || {
+                Err(TeacherInteractionExecutionError::MessageTimedOut)
+            })
+            .unwrap();
+        let reply = loop {
+            if let Some(reply) = confirmations.poll() {
+                break reply;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(reply.result.state, TeacherInteractionState::Failed as i32);
+        assert_eq!(
+            reply.result.diagnostic,
+            "teacher_interaction.message_confirmation_timeout"
+        );
+    }
+
+    #[test]
+    fn late_confirmation_from_timed_out_dialog_cannot_complete_next_request() {
+        use classmesh_protocol::control_wire::TeacherInteractionState;
+        let (release, wait) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut confirmations = TeacherMessageConfirmationRuntime::new();
+        confirmations
+            .start(100, 7, 80, 1, move || {
+                let _ = wait.recv();
+                Ok(())
+            })
+            .unwrap();
+        // Force the monotonic timeout without sleeping for 13 seconds.
+        confirmations.pending.as_mut().unwrap().started -= std::time::Duration::from_secs(14);
+        let timed_out = confirmations.poll().expect("bound must expire");
+        assert_eq!(
+            timed_out.result.state,
+            TeacherInteractionState::Failed as i32
+        );
+        assert_eq!(timed_out.request_id, 1);
+
+        assert_eq!(
+            confirmations.start(100, 7, 80, 2, || Ok(())),
+            Err("teacher_interaction.message_busy")
+        );
+        release.send(()).unwrap(); // stale old result must go to dropped receiver
+        while !confirmations
+            .confirmation_thread
+            .as_ref()
+            .unwrap()
+            .is_finished()
+        {
+            std::thread::yield_now();
+        }
+        confirmations.start(100, 7, 80, 2, || Ok(())).unwrap();
+        let next = loop {
+            if let Some(reply) = confirmations.poll() {
+                break reply;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(next.request_id, 2);
+        assert_eq!(next.result.state, TeacherInteractionState::Completed as i32);
+    }
+
+    #[test]
+    fn queued_success_after_absolute_deadline_must_fail_closed() {
+        use classmesh_protocol::control_wire::TeacherInteractionState;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut confirmations = TeacherMessageConfirmationRuntime {
+            confirmation_thread: None,
+            pending: Some(PendingTeacherMessage {
+                process_id: 100,
+                session_id: 7,
+                control_session_id: 80,
+                request_id: 3,
+                started: std::time::Instant::now() - std::time::Duration::from_secs(14),
+                rx,
+            }),
+        };
+        tx.send(
+            classmesh_windows_runtime::ipc::WorkerTeacherInteractionResult {
+                process_id: 100,
+                session_id: 7,
+                control_session_id: 80,
+                request_id: 3,
+                result: classmesh_protocol::control_wire::TeacherInteractionResult {
+                    kind: classmesh_protocol::control_wire::TeacherInteractionKind::Message as i32,
+                    state: TeacherInteractionState::Completed as i32,
+                    diagnostic: String::new(),
+                },
+            },
+        )
+        .unwrap();
+        let reply = confirmations
+            .poll()
+            .expect("expired confirmation must terminate");
+        assert_eq!(reply.result.state, TeacherInteractionState::Failed as i32);
     }
 
     #[test]
@@ -2660,6 +3446,19 @@ mod focused_profile_tests {
     }
 
     #[test]
+    fn idle_capture_pacing_preserves_configured_frame_interval() {
+        assert_eq!(
+            no_frame_poll_interval(None),
+            std::time::Duration::from_millis(16)
+        );
+        let profile = FocusedWorkerProfile::from_reconfigure(&reconfigure()).unwrap();
+        assert_eq!(
+            no_frame_poll_interval(Some(profile)),
+            std::time::Duration::from_micros(33_333)
+        );
+    }
+
+    #[test]
     fn focused_profile_rejects_transport_change_and_invalid_geometry() {
         let mut transport_change = reconfigure();
         transport_change.transport = MediaTransport::QuicDatagram as i32;
@@ -2674,5 +3473,46 @@ mod focused_profile_tests {
             FocusedWorkerProfile::from_reconfigure(&odd_geometry),
             Err("worker.media.invalid_geometry")
         );
+    }
+}
+
+#[cfg(test)]
+mod handshake_boundary_regression {
+    use super::*;
+    use classmesh_windows_runtime::ipc::{IpcControlCommand, IpcFrame, IpcFrameDecoder};
+
+    #[test]
+    fn ready_followed_by_fragmented_command_preserves_all_command_bytes() {
+        let ready = IpcFrame::service_ready().encode().unwrap();
+        let command = IpcFrame::control(IpcControlCommand::LockWorkstation)
+            .encode()
+            .unwrap();
+        let mut wire = ready.clone();
+        wire.extend_from_slice(&command[..3]);
+        wire.extend_from_slice(&command[3..]);
+        let mut cursor = 0;
+        let received = read_one_frame_from_reader(|buf| {
+            let n = buf.len().min(wire.len() - cursor);
+            buf[..n].copy_from_slice(&wire[cursor..cursor + n]);
+            cursor += n;
+            Ok(n)
+        })
+        .unwrap();
+        assert!(matches!(
+            received.message().unwrap(),
+            classmesh_windows_runtime::ipc::IpcMessage::ServiceReady
+        ));
+        assert_eq!(
+            cursor,
+            ready.len(),
+            "handshake must not consume command bytes"
+        );
+        let mut decoder = IpcFrameDecoder::default();
+        let frames = decoder.push_bytes(&wire[cursor..]).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            frames[0].message().unwrap(),
+            classmesh_windows_runtime::ipc::IpcMessage::Control(_)
+        ));
     }
 }

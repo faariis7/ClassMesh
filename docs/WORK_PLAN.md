@@ -1,3 +1,287 @@
+## Unified candidate and qualification gates — 2026-12-07
+
+Qualify the complete #818 lineage as one integration candidate. Keep the
+overlapping #814 implementation and #816 documentation branch as historical
+refs. The unified route includes the pre-commit regression, and the Azure
+procedure retains the original x64 helper baseline of 29 bundle and 30
+diagnostics tests at `0559455700196bdc54922be764b4539337ee18dc`.
+[Candidate handoff](AGENT_HANDOFF.md)
+
+VM1 ARM64 can qualify native Service tests, synthetic protected storage and
+ordinary Preview startup. Azure VM Agent has run native x64 helper tests in
+Session 0. Use the Azure lab for clean x64 MSI and interactive qualification
+once the verified kit and authorized interactive access are available.
+Reserve the physical lab for real presentation,
+focused monitoring, recovery and network acceptance. Keep #688 open for
+approved protected and signed images, exact Service/Worker IPC and an actual
+ordinary-account Teacher and Student acknowledgment. [Azure procedure](WINDOWS_AZURE_EVALUATION.md)
+
+Commercial P6 is still default-off. The isolated native checkpoint qualifies
+the synthetic mechanism. Service-owned state, device activation under
+approved trust, active/expiry entitlement policy, recovery and an anchor
+outside the local rollback scope still require separate acceptance.
+[P6 contract](COMMERCIAL_TEACHER_SERVICE_CONTRACT.md)
+
+## Final Windows release integration
+
+Run the sustained clean and impaired classroom fixture and preserve latency,
+process resource samples and socket cleanup under #688. Qualify locked files,
+space exhaustion and interrupted upgrades on a separate disposable Windows x64
+guest. [Advanced qualification](WINDOWS_ADVANCED_QUALIFICATION.md)
+
+The candidate carries the full M2 to M5 ancestry and consolidates related Windows artifacts in one exact-run kit. Verify each role installer, sender-retirement ownership, portable and native gates, and the complete kit receipt before handoff. Keep the protected, physical and signed deployment gates in #688. [Final release qualification](WINDOWS_FINAL_RELEASE_QUALIFICATION.md)
+
+Draft #781 tracks the consolidated candidate. The native Windows installer job checks all four registered-Service refusals, compares before/after file hashes and registrations, and verifies fixture removal. Stable manifest verification requires independent publisher and timestamp signer pins. Use the linked exact-run evidence to confirm each automated gate.
+
+The [advanced qualification](WINDOWS_ADVANCED_QUALIFICATION.md) adds loopback scale and pressure measurements, read-only deployment evidence, explicit Stable payload checks and disposable installer failure scenarios.
+
+### Windows lab coverage
+
+Use the operator-managed Azure Windows 11 Pro 25H2 x64 evaluation VM alongside
+VM1. The recorded Azure configuration is 2 vCPUs, 16 GiB RAM and a 127 GiB OS
+disk. Its original helper baseline passed 29 MVP bundle and 30 diagnostic
+fixture tests. The latest independent preflight timed out, so confirm private
+guest access before assigning a run.
+
+The Azure sequence covers clean-state inventory, native x64 toolchains, agent
+restart, exact Preview integrity, UI and installer tests, then authorized
+Service, Worker, IPC and native Commercial fixtures. Keep the operator's
+restricted access, daily automatic shutdown and trial budget in place.
+Retain VM1 evidence and reserve physical GPU and two-PC network acceptance for
+the corresponding hardware lab. [Azure qualification procedure](WINDOWS_AZURE_EVALUATION.md)
+
+## Windows M5 installer and release qualification
+
+The isolated M5 candidate is stacked on Draft [#779](https://github.com/faariis7/ClassMesh/pull/779). It builds distinct native x64 Teacher and Student Preview packages from the same-run MVP receipts. The role-specific MSI stages files through Windows Installer and keeps the protected Student activation procedure separate. See the [M5 administrator and qualification guide](WINDOWS_M5_INSTALLER.md).
+
+- [x] Author role packages, upgrade transaction and staging ownership checks.
+- [x] Implement signed channel manifest, package hashes, managed sequence floor and HTTPS discovery.
+- [x] Cover presentation status freshness and bounded retirement with focused tests.
+- [x] Record baseline native Windows lifecycle and MSI hashes for stacked [#780](https://github.com/faariis7/ClassMesh/pull/780).
+- [ ] Measure ordinary-user Teacher startup and window responsiveness on an interactive disposable Windows x64 desktop.
+- [ ] Record disposable Windows interruption/reboot, approved lab Authenticode and protected activation evidence in [#688](https://github.com/faariis7/ClassMesh/issues/688).
+- [ ] Obtain independent commercial signing, toolchain and deployment approval before a stable release.
+
+## Installed Teacher M4 recovery
+
+The M4 branch stacks on the exact M3 candidate in Draft #778. It adds bounded,
+policy-checked installed reconnect, Worker transition retirement and power-aware
+media suspension. Keep protected M2 on Draft #776. Use the
+[M4 runtime qualification](M4_RUNTIME_RECOVERY_QUALIFICATION.md) to measure
+native Service/Worker recovery, fresh keys and physical output for both
+transports before accepting M4 under #688.
+
+## Trusted Teacher startup — ADR-0009
+
+The roster format, issuer, protected startup and Windows entry point are implemented.
+Student Live enrollment issues a leaf for an explicit authority-approved DNS
+name or IP. Use the same name in protected Teacher policy.
+Run protected M2 with the exact signed release images and an approved disposable lab.
+Record ordinary Teacher startup, authorized visible Message confirmation, correlated
+Completed, revocation, replay denial and cleanup. Advance M3/M4 only with actual
+qualified control and physical rendering/recovery evidence. See the
+[Teacher lab procedure](../tools/classmesh-lab/WINDOWS_TEACHER_LIVE.md).
+
+On 2026-11-26, VM1 ran the signed `353c38a8` Service under SCM as LocalSystem
+and reached Teacher's command capability preflight over enrolled QUIC. The
+ordinary Worker could not open the Service process to verify its token. Keep
+M2 open until the exact protected Service and ordinary Worker authenticate
+and a human acknowledgment produces a correlated `Completed`. The
+[VM1 run record](WINDOWS_RUNTIME_PLAN.md#protected-vm1-run--2026-11-26) lists
+the measured results, cleanup, and next regression. The follow-up supplies
+limited, query-only Service identity handles to the exact launched Worker
+through the SYSTEM-owned primary pipe. The next guarded VM1 run must verify
+`TeacherMessage negotiated: true` on the matching signed candidate.
+
+## Installed Teacher M3 qualification
+
+[Draft PR #778](https://github.com/faariis7/ClassMesh/pull/778) implements
+Unicast and Multicast for the single enrolled Student, selected by protected
+Teacher policy. Use the [two-host procedure](M3_INSTALLED_PRESENTATION_QUALIFICATION.md)
+for each transport. Physical acceptance requires visible Student rendering,
+exact teardown, restart, recovery and the established GPU/network performance
+measurements. Keep the separate protected M2 qualification on Draft #776.
+
+## Unified RC follow-up — 2026-11-25
+
+The single release-integration branch remains [Draft PR #776](https://github.com/faariis7/ClassMesh/pull/776),
+using #771 as its base. Track the installed product workflow under [#688](https://github.com/faariis7/ClassMesh/issues/688).
+The 2026-11-18 checkpoint below describes its historical source revision and evidence.
+
+| Priority | Work | Completion evidence or required input |
+| --- | --- | --- |
+| 1 | Lockfile repair and Service #777 integration | Root/fuzz audit, exact-head hosted Windows/Security and the Service lifecycle regression on VM1 |
+| 2 | Verify release artifact and qualification-tool availability | Download same-head x64 package, independently verify inventory, provenance and checksums, and run VM runtime preflight |
+| 3 | Protected M2 acceptance | Apply the [approved trust and operator procedure](WINDOWS_RUNTIME_PLAN.md). Provide approved issuer, enrolled inputs and signed Service/Worker images for the implemented startup |
+| 4 | Physical M3 and network acceptance | Run the [x64 lab sequence](M3_ASYNC_H264_HARDWARE_QUALIFICATION.md) on the target adapter/driver and two physical hosts |
+| 5 | Production go/no-go | Independent security and release owners approve the signed images, protected installation, real M2/M3 evidence, and rollback |
+
+In-scope software evidence, VM runs, physical qualification and trusted
+deployment each have their own gate. Classroom scale and soak remain separately
+tracked by #288. Optional Phase 12 administrative features, other roadmap
+milestones and commercial enhancements remain outside this candidate.
+
+## Unified release candidate — 2026-11-18
+
+Branch `integration/classmesh-unified-release-candidate`, Draft stacked on #771.
+Candidate SHA, current check URLs, native logs and artifact checksums are recorded
+in the Draft PR evidence section; source-PR results never qualify this candidate.
+
+### Integrated provenance
+
+- #771 `11233f8236d15fa36aefab1ebb559997d412eed5` is the M3 baseline,
+  including #772 `71efba19` and #775 `d33d6b72` by ancestry.
+- Merge #773 `9a4373a2cc75d44c8b24b693ec14fbdcb0c4e5b1`: only the missing
+  `a2368353`, `6ffe2d5a`, `9a4373a2` commits above shared base `49fdd990`.
+  Retains Service #761/#764 revocation and exact pending-install cancellation;
+  #763 `2426ca65` changes are consolidated in #773, not duplicated by history.
+- Cherry-pick #774 `a3a56ef0`, `0c972966`, `4bd9441d` with `-x` trailers;
+  no unrelated-history merge. `git range-diff` confirms source patches;
+  workflow conflicts preserve multicast checks plus Cargo-JSON test discovery.
+- Merge current main `19a472e5`, retaining #696 `34a3826d` unified Windows
+  packaging and engineering instructions, absent from the older M3 base.
+- RC-specific changes: one equivalent heartbeat let-chain for new MSRV Clippy;
+  committed root/fuzz lockfiles, locked CI and dependency inventory/provenance.
+  No new protocol, trust authority, allow path, feature activation or crypto downgrade.
+
+### Release checklist and evidence rules
+
+- [x] One reversible unified branch; source branches unchanged; no main merge.
+- [x] Software boundaries retained: deny-only bounded roster screening; exact
+  Worker/session revocation; bounded starts and cancellation; authenticated IPC;
+  authenticated SFrame before H.264, replay/rotation and bounded recovery queues.
+- [x] All source heads refreshed and hosted source CI/Security verified before import.
+- [ ] Exact final SHA: macOS fmt, Clippy, workspace/doc tests, correlation and audit.
+- [ ] Exact final SHA: VM1 native workspace, Service/Worker/Teacher/Identity,
+  ACL/v12, trusted-policy, protected loopback, Clippy, native guards/build/bundle.
+- [ ] Exact final SHA: Portable Rust, Windows Build including Rust 1.88 tests,
+  CodeQL analysis AND alert gate, Gitleaks, root/fuzz RustSec and fuzz smoke.
+- [ ] Download same-head Windows x64 package; validate fixed executables/index,
+  record ZIP/index/executable SHA-256 and source/CI metadata; inspect for secrets.
+- [ ] Independent security-owner and release-owner review, trust approval,
+  physical GPU/two-host qualification and authorized deployment decision.
+
+Unchecked boxes are release gates, not claims of failed implementation. The Draft
+PR carries live measured outcomes to avoid self-referential SHA edits and stale
+CI claims in source. VM1 is Windows 11 ARM64, not physical x64. Hosted x64 tests,
+VM tests, implemented code and production approval are separate statuses.
+
+### Measured candidate validation
+
+The unified candidate has passed macOS ARM64 Rust 1.100 stable and Rust 1.88
+workspace/doc tests (1,333 each), rustfmt, workspace Clippy with warnings denied,
+6 multicast correlation regressions, Cargo artifact selection fixtures, 28 package
+and 30 diagnostic regressions. Root/fuzz audits use cargo-audit 0.23.0 and database
+`233155b4025b854c68a4b199c0e32d7fd53291a2`: zero blocking vulnerabilities, no ignores;
+four visible root maintenance notices remain. Reviewed #774 external dependency
+versions are retained; only local workspace dependency edges are reconciled.
+
+VM1 Windows 11 ARM64 / Rust 1.99 native validation is split by required privileges:
+1,749 top-level workspace tests passed as the ordinary account; 49 tests needing
+machine CNG keys, protected test ACL/Registry/volume access or symlink fixtures
+passed in a narrowly filtered elevated rerun. This covers all 1,798 top-level
+workspace tests, with no ignored tests or unresolved failures. Child-process
+results are kept in logs rather than double-counted. Ordinary-user Clippy and
+trusted-policy Clippy, Service config parser, protected unicast/multicast loopback
+(replay, forged high ID, epoch rotation), and native application builds passed.
+The initial OS permission failures are retained as harness evidence, not presented
+as code regressions or hidden by skips. No Service was installed and no persistent
+trust/SCM setting was changed. VM1 is not physical x64 qualification.
+
+The final immutable SHA, same-SHA reruns, hosted outcomes, CodeQL scan ref/tree,
+artifact URLs and ZIP/index/executable checksums are the live evidence record in
+[Draft PR #776](https://github.com/faariis7/ClassMesh/pull/776). These prose counts
+alone never qualify a later commit: exact-head Actions and native evidence remain
+mandatory. Hosted x64 stable/MSRV builds and package validation are independent
+of VM1; no unsigned bundle is commercially trusted or approved for installation.
+
+### Security disposition and external owners
+
+Main CodeQL alerts #1–#5 remain OPEN, verified through GitHub on 2026-11-18.
+#1 nonce buffer was filled with OS randomness before use and failed on entropy
+error; #772 uses explicit `ring::rand::generate`. #2 was a test-only zero fallback,
+now replaced by live-proof replay denial. #3–#5 unchecked descriptor/ACE/SID typed
+reads are bounded/aligned by #772, with native negative regressions. They are
+remediated on this candidate, not dismissed on main. Final CodeQL must find no
+candidate alerts. Independent security review is still required; automated scans
+and this integration review do not grant that approval.
+
+| Gate | Accountable role | Required evidence |
+| --- | --- | --- |
+| M2 trust and real Completed | Security/trust owner + Service/Teacher owners | Approved CA/root, image signer, enrollment, roster issuer/verifier; LocalSystem to ordinary Teacher to Worker Completed; unauthorized/replay rejection and cleanup (#688) |
+| M3 GPU/presentation | Media/GPU owner + physical lab operator | Windows x64 D3D11 H.264, authenticated changing nonblank Student output, Stop/restart/recovery/device loss/minimize/restore |
+| Multicast target network | Network owner + two-host lab operator | Two physical x64 hosts/VLAN, selected sender/receiver NIC counters, attributed packets and Worker delivery |
+| Independent security/release approval | Security reviewer + release owner | Alert disposition, dependency maintenance notices, signing/installer/rollback approval |
+
+Roles are required owners, not an assertion that a named person has accepted.
+
+### Installation and rollback
+
+Use the existing [Windows package guide](WINDOWS_MVP_QUICKSTART.md) to download,
+verify ZIP SHA-256 from trusted CI, expand into a fresh local private directory,
+and Validate with independently recorded source/run/attempt/index pins. Package
+`0.0.1` is an unsigned RC: Windows 11 x64 is the qualification target, Rust 1.88+
+plus MSVC/Windows SDK is required for source builds, and the x64 VC++ runtime
+must satisfy each executable's generated bundle index. Preflight the actual
+machine; compilation does not prove runtime availability. Both lockfiles are the
+dependency inventory; toolchain/image versions must accompany any rebuild.
+
+Do not install Service or enroll trust from this task. An approved deployment
+requires protected paths/ACLs, approved Authenticode images, independently enrolled
+trust/roster authority, actual LocalSystem lifecycle and verified previous signed
+artifacts. Keep async H.264 confined to the qualification lab.
+
+For this noninstalled package, close only its own Teacher process, retain evidence,
+and remove only the newly created extraction/report directories. Roll back code
+by selecting the prior reviewed SHA on a new branch (no source-branch resets).
+For a future installed release, the Service/installer owner must stop the approved
+Service, retire Worker/session/key state, invoke the approved signed rollback
+transaction and recheck exact image pins, policy epoch, ordinary-account denial
+and authorized Completed. Never copy old policy files, lower an antirollback epoch,
+change trusted signers or assume an older EXE alone is an authorized rollback.
+
+Recommendation remains **NO-GO for production** until all independent/physical
+and exact-candidate validation gates are satisfied. Software RC review may proceed
+once the exact-head checks and artifacts are verified in the Draft PR.
+
+## M3 final multicast integration candidate — 2026-11-18
+
+PR #771 combines the existing protected M3/decoder recovery, #769 bounded
+multicast diagnostics, #770 async H.264 qualification lab and #772 security
+hardening with the three additional qualification commits from #775
+(`3b0f3168`, `95741822`, `d33d6b72`). #769 is already an ancestor; its endpoints
+and diagnostic implementation are reused, not reintroduced.
+
+The #775 increment adds the bounded Windows PowerShell runner, selected-NIC
+counter-checked gap attribution, exact reassembly expiry/window-eviction IDs,
+Worker consumer totals, redacted reports and native runner parsing in CI.
+The merge retains the integrated receive-window byte budget. Production UDP,
+SFrame and NACK policy, authentication and decoder selection are unchanged.
+
+Acceptance requires Rustfmt, workspace Clippy with warnings denied, workspace
+tests, correlation regressions, available native VM1 paths and both CI/security
+workflows on the final #771 head. Exact commits, commands, outcomes and scan
+refs are recorded in PR #771; older checkpoint results do not qualify this head.
+The candidate remains Draft and is not merged to `main`.
+
+Open gates: two physical Windows x64 hosts on the target wired VLAN, paired
+NIC captures on the affected and comparison adapters, authenticated changing
+nonblank Student HWND/D3D11 frames through Stop/restart/device loss and
+minimize/restore, independent security sign-off, and the protected M2 trust
+roots/signers plus authorized LocalSystem-to-Teacher-to-Worker flow (#688).
+VM1 ARM64 and synthetic ciphertext-consumer counts do not satisfy those gates.
+
+## RustSec / CI candidate — PR #774 (2026-11-18)
+
+Qualify the Rust 1.88 minimum and published dependency remediation through the
+full stable Portable Rust/Windows Build checks, full native Windows workspace
+tests on 1.88, and the unchanged RustSec policy. The Phase 10 freeze step reads
+Cargo's executable artifact instead of assuming an output directory. The
+[dependency report](RUST_DEPENDENCY_AUDIT.md) records the tested 1.85 backport
+alternatives and why a crypto downgrade was rejected. Exact-head hosted outcomes
+belong to PR #774; merging is not authorized by this task. Physical classroom,
+Windows deployment, and trust qualification remain separate.
+
 ## Active execution checkpoint — Phase 13 signed release manifest foundation (2026-10-31)
 
 **Next isolated signing batch:** branch `codex/phase13-release-signing` adds a create-only detached-CMS producer using a CurrentUser RSA-2048+ code-signing certificate supplied by the release operator. VM1 RED lacked signer; GREEN generated a signed manifest for the exact copied #644 bundle, independent verifier accepted it, duplicate overwrite and zero sequence were denied; disposable cert and directory cleanup followed. Windows CI must run this native test after the verifier test. This does not supply a production certificate, Authenticode signatures, protected verifier pin or installer/update authority.
