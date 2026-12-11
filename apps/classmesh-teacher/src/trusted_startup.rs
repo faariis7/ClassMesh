@@ -243,7 +243,6 @@ pub(crate) struct PreparedTeacher {
     pub(crate) session: ClientControlSession,
     pub(crate) route: TeacherControlRoute,
     pub(crate) authorization: LiveAuthorizationStore,
-    pub(crate) display_name: String,
     pub(crate) clock: TeacherClock,
     pub(crate) presentation: Option<PreparedPresentation>,
 }
@@ -280,6 +279,15 @@ impl InstalledTeacherStartup {
             self.started.elapsed(),
             unix_ms().ok(),
         ))
+    }
+
+    pub(crate) fn configured_target(&self) -> StartupResult<(MonitoringSourceId, String)> {
+        let validated = validate_policy(
+            self.policy.bytes(),
+            self.policy.epoch(),
+            self.current_time()?,
+        )?;
+        Ok((validated.source, validated.target.server_name))
     }
 
     pub(crate) async fn connect(&self, recovery: RecoveryPolicy) -> StartupResult<PreparedTeacher> {
@@ -337,7 +345,6 @@ impl InstalledTeacherStartup {
             session,
             route,
             authorization: validated.authorization,
-            display_name: validated.target.server_name,
             clock,
             presentation,
         })

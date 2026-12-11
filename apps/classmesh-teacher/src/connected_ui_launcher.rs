@@ -22,6 +22,7 @@ use crate::connected_runtime::{
     drive_authenticated_teacher_duplex,
 };
 use crate::receiver_playback_session::TeacherPlaybackSessionOwner;
+use crate::trusted_startup::PreparedTeacher;
 use crate::ui_egui::{self, InstalledMessageTarget, TeacherUiControlBridge};
 
 /// This represents the one owned QUIC runtime thread, not a second receive
@@ -190,6 +191,29 @@ fn preflight_control_route(
     session: &ClientControlSession,
     authorization: &LiveAuthorizationStore,
 ) -> Result<(), TeacherConnectedPlaybackError> {
+    preflight_active_route(route, session, authorization, false)
+}
+
+pub(crate) fn preflight_installed_route(
+    prepared: &PreparedTeacher,
+) -> Result<(), TeacherConnectedPlaybackError> {
+    preflight_active_route(
+        prepared.route,
+        &prepared.session,
+        &prepared.authorization,
+        prepared
+            .presentation
+            .as_ref()
+            .is_some_and(|config| config.negotiated(&prepared.session.established)),
+    )
+}
+
+fn preflight_active_route(
+    route: TeacherControlRoute,
+    session: &ClientControlSession,
+    authorization: &LiveAuthorizationStore,
+    presentation_negotiated: bool,
+) -> Result<(), TeacherConnectedPlaybackError> {
     let negotiated = &session.established.negotiated;
     validate_enrolled_startup(
         route.is_active(),
@@ -203,7 +227,7 @@ fn preflight_control_route(
         ) || teacher_interaction::open_target_available(
             negotiated.version,
             &negotiated.capabilities,
-        ),
+        ) || presentation_negotiated,
         negotiated.role == ControlRole::Teacher,
     )?;
     verify_current_student(
@@ -393,23 +417,23 @@ pub fn run_installed_teacher(check_only: bool) -> Result<(), Box<dyn std::error:
         .build()?;
     let startup =
         InstalledTeacherStartup::open().map_err(|error| -> Box<dyn std::error::Error> { error })?;
-    let prepared = runtime
-        .block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                startup.connect(DEFAULT_RECONNECT_POLICY),
-            )
-            .await?
-        })
-        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
-    preflight_control_route(prepared.route, &prepared.session, &prepared.authorization)
-        .map_err(EnrolledTeacherUiLaunchError::UntrustedStartup)?;
-    if (prepared.clock)() == u64::MAX {
-        return Err(
-            "protected Teacher policy changed or expired before the native launcher".into(),
-        );
-    }
     if check_only {
+        let prepared = runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    startup.connect(DEFAULT_RECONNECT_POLICY),
+                )
+                .await?
+            })
+            .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+        preflight_installed_route(&prepared)
+            .map_err(EnrolledTeacherUiLaunchError::UntrustedStartup)?;
+        if (prepared.clock)() == u64::MAX {
+            return Err(
+                "protected Teacher policy changed or expired before the startup probe".into(),
+            );
+        }
         let session = prepared.session;
         let endpoint = prepared.endpoint;
         let negotiated = &session.established.negotiated;
@@ -429,17 +453,19 @@ pub fn run_installed_teacher(check_only: bool) -> Result<(), Box<dyn std::error:
         return Ok(());
     }
 
+    let (source, display_name) = startup
+        .configured_target()
+        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
     let target = InstalledMessageTarget {
-        source: prepared.route.source_id(),
-        session: prepared.route.control_session_id(),
-        display_name: prepared.display_name.clone(),
+        source,
+        session: 0,
+        display_name,
     };
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancellation = std::sync::Arc::clone(&shutdown);
     let (bridge, thread) = start_runtime_thread(move |events, actions| {
         runtime.block_on(run_installed_recovery(
             startup,
-            prepared,
             events,
             actions,
             cancellation,

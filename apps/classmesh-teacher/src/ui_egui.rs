@@ -189,6 +189,7 @@ pub enum TeacherUiControlEvent {
     Disconnected,
     InstalledConnected(u64, TeacherInteractionUiContext),
     Recovering,
+    WaitingForWorker,
     RecoveryFailed(&'static str),
 }
 
@@ -485,7 +486,13 @@ impl TeacherEguiShell {
                 Ok(TeacherUiControlEvent::Recovering) => {
                     self.pending_action = None;
                     self.disconnect_preserving_command_history();
+                    self.show_installed_target(PresenceState::ControlRecovering);
                     self.recovery_status = Some("Student disconnected. Reconnecting…");
+                }
+                Ok(TeacherUiControlEvent::WaitingForWorker) => {
+                    self.recovery_status = Some(
+                        "Student Service reached. Check Windows sign-in and Student permissions.",
+                    );
                 }
                 Ok(TeacherUiControlEvent::RecoveryFailed(message)) => {
                     self.pending_action = None;
@@ -621,31 +628,39 @@ impl TeacherEguiShell {
         if (target.source, target.session) != (context.source_id, context.control_session_id) {
             return false;
         }
-        let first_observation = self.teacher_interaction_context.is_none();
-        if first_observation {
-            let added = self.classroom.upsert(ClassroomDeviceSnapshot {
-                source_id: target.source,
-                display_name: target.display_name.clone(),
-                health: DeviceHealth {
-                    presence: PresenceState::Online,
-                    media: MediaState::Idle,
-                    service_ready: false,
-                    worker_ready: false,
-                },
-                quality_tier: None,
-                thumbnail_available: false,
-                interactive_active: false,
-            });
-            if added.is_err() || self.classroom.select(Some(target.source)).is_err() {
-                return false;
-            }
+        if self.teacher_interaction_context.is_none() {
+            return self.show_installed_target(PresenceState::Online);
         }
         true
+    }
+
+    fn show_installed_target(&mut self, presence: PresenceState) -> bool {
+        let Some(target) = &self.installed_message_target else {
+            return false;
+        };
+        let source = target.source;
+        let previous_selection = self.classroom.selected();
+        let added = self.classroom.upsert(ClassroomDeviceSnapshot {
+            source_id: source,
+            display_name: target.display_name.clone(),
+            health: DeviceHealth {
+                presence,
+                media: MediaState::Idle,
+                service_ready: presence == PresenceState::Online,
+                worker_ready: false,
+            },
+            quality_tier: None,
+            thumbnail_available: false,
+            interactive_active: false,
+        });
+        added.is_ok()
+            && (previous_selection.is_some() || self.classroom.select(Some(source)).is_ok())
     }
 
     fn installed_message_route(&self) -> Option<(MonitoringSourceId, u64)> {
         self.installed_message_target
             .as_ref()
+            .filter(|target| target.session != 0)
             .map(|target| (target.source, target.session))
     }
 
@@ -698,6 +713,10 @@ impl TeacherEguiShell {
         }
         let history = std::mem::take(&mut self.command_status);
         self.clear_teacher_interaction_context();
+        if let Some(target) = &mut self.installed_message_target {
+            target.session = 0;
+            self.show_installed_target(PresenceState::Offline);
+        }
         self.command_status = history;
     }
 
@@ -1365,6 +1384,9 @@ pub(crate) fn run_teacher_window(
                 installed_message_target: target,
                 ..Default::default()
             };
+            if app.show_installed_target(PresenceState::Connecting) {
+                app.recovery_status = Some("Connecting securely to Student…");
+            }
             app.attach_control_bridge(bridge);
             Ok(Box::new(app))
         }),
@@ -1523,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn installed_message_target_enters_the_classroom_only_for_its_live_session() {
+    fn installed_message_target_grants_actions_only_for_its_live_session() {
         let (event_tx, event_rx) = std::sync::mpsc::sync_channel(4);
         let (action_tx, action_rx) = std::sync::mpsc::sync_channel(2);
         let mut app = TeacherEguiShell {
@@ -1566,7 +1588,11 @@ mod tests {
         app.queue_teacher_interaction_request(TeacherInteractionUiRequest::Message("Stale".into()));
         drop(event_tx);
         app.poll_control_bridge();
-        assert!(app.classroom.is_empty());
+        assert_eq!(
+            app.classroom.rows()[0].health.presence,
+            PresenceState::Offline
+        );
+        assert!(app.installed_message_route().is_none());
         assert!(app.take_pending_action().is_none());
         assert!(action_rx.try_recv().is_err());
     }
@@ -2338,6 +2364,13 @@ mod tests {
             }),
             ..Default::default()
         };
+        app.installed_message_target.as_mut().unwrap().session = 0;
+        assert!(app.show_installed_target(PresenceState::Connecting));
+        assert_eq!(
+            app.classroom.rows()[0].health.presence,
+            PresenceState::Connecting
+        );
+        assert!(app.installed_message_route().is_none());
         app.attach_control_bridge(TeacherUiControlBridge::new(rx, actions));
         tx.try_send(TeacherUiControlEvent::InstalledConnected(
             1,
@@ -2346,6 +2379,10 @@ mod tests {
         .unwrap();
         app.poll_control_bridge();
         assert_eq!(app.installed_generation, 1);
+        assert_eq!(
+            app.classroom.rows()[0].health.presence,
+            PresenceState::Online
+        );
         tx.try_send(TeacherUiControlEvent::Recovering).unwrap();
         tx.try_send(TeacherUiControlEvent::InstalledConnected(
             1,
@@ -2355,12 +2392,25 @@ mod tests {
         app.poll_control_bridge();
         assert!(app.teacher_interaction_context.is_none());
         assert!(app.recovery_status.is_some());
+        assert_eq!(
+            app.classroom.rows()[0].health.presence,
+            PresenceState::ControlRecovering
+        );
+        assert!(app.installed_message_route().is_none());
         tx.try_send(TeacherUiControlEvent::InstalledConnected(2, context))
             .unwrap();
         app.poll_control_bridge();
         assert_eq!(app.installed_generation, 2);
         assert!(app.teacher_interaction_context.is_some());
         assert!(app.recovery_status.is_none());
+        tx.try_send(TeacherUiControlEvent::RecoveryFailed("Student unavailable"))
+            .unwrap();
+        app.poll_control_bridge();
+        assert!(app.installed_message_route().is_none());
+        assert_eq!(
+            app.classroom.rows()[0].health.presence,
+            PresenceState::Offline
+        );
     }
 
     #[test]

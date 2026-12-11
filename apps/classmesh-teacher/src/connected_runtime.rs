@@ -428,10 +428,16 @@ async fn run_teacher_session_inner(
         negotiated.version,
         &negotiated.capabilities,
     );
+    let can_present = presentation.as_ref().is_some_and(|(_, controller)| {
+        matches!(
+            controller.availability(&session.established),
+            PresentationUiStatus::Ready(_)
+        )
+    });
     if negotiated.role != ControlRole::Teacher
         || negotiated.version.major != 0
         || negotiated.version.minor < 8
-        || (!can_playback && !can_command)
+        || (!can_playback && !can_command && !can_present)
     {
         return Err(TeacherConnectedPlaybackError::NotNegotiated);
     }
@@ -441,12 +447,10 @@ async fn run_teacher_session_inner(
         version: negotiated.version,
         capabilities: negotiated.capabilities.clone(),
     };
-    // M2 command control is independent of M3 video. Do not require a
-    // ReceiverPlaybackDiagnostic before admitting an authenticated Teacher.
-    // Verify the actual TLS peer against the current enrolled StudentDevice
-    // roster *before* publishing any interactive GUI authority. Every later
-    // command revalidates that authority in TeacherCommandSender.
-    if can_command {
+    // Presentation and commands negotiate independently. Both require the
+    // current enrolled StudentDevice before they can publish GUI authority.
+    // The command and presentation senders revalidate the current peer.
+    if can_command || can_present {
         verify_current_student(
             route.expected_student(),
             &session.connection,

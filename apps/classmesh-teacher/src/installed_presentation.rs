@@ -164,6 +164,16 @@ impl PreparedPresentation {
         }
     }
 
+    pub(crate) fn negotiated(&self, session: &EstablishedControlSession) -> bool {
+        [
+            Capability::TeacherPresentation,
+            Capability::SframeGroupMedia,
+            self.capability(),
+        ]
+        .iter()
+        .all(|capability| session.negotiated.capabilities.contains(capability))
+    }
+
     fn wire_transport(&self) -> MediaTransport {
         match self.transport {
             PresentationTransport::Multicast { .. } => MediaTransport::UdpMulticast,
@@ -317,14 +327,7 @@ impl InstalledPresentation {
                 "An administrator must configure an available presentation transport.",
             );
         };
-        if ![
-            Capability::TeacherPresentation,
-            Capability::SframeGroupMedia,
-            config.capability(),
-        ]
-        .iter()
-        .all(|capability| session.negotiated.capabilities.contains(capability))
-        {
+        if !config.negotiated(session) {
             return PresentationUiStatus::Unavailable(
                 "The Student did not negotiate the configured presentation transport.",
             );
