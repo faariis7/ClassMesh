@@ -43,6 +43,15 @@ signer and independent approvals. It accepts the existing bounded
 
 ## Administration
 
+For a signed release staged by Discover, use
+`windows-release-manifest.ps1 -Mode Install -InstallRole Teacher` or `Student`
+with the same release directory, channel, protected minimum sequence and
+independent signing pins. Add `-WhatIf` to verify the package before starting
+Windows Installer. Keep the package and generated Windows Installer log in an
+administrator-controlled directory. Student installation follows the existing
+SCM retirement requirement. After exit 3010, reboot and run
+`Verify -InstalledRole` before starting the product.
+
 Use a trusted administrative console or an organization-managed deployment running in the approved machine context. Store packages and logs in admin-writable storage with ordinary users limited to read access. Validate the manifest from a trusted checkout before using any managed package. The examples below use the Teacher package. Substitute `ClassMeshStudent-x64.msi` for student staging.
 
 ```powershell

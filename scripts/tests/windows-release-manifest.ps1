@@ -55,6 +55,17 @@ try {
     & $release -Mode Sign -Directory $temp -Channel preview -SigningCertificate $certificate -ExpectedChecksumsSha256 $checksumPin
     $pin = Get-Sha256Hex -Bytes $certificate.RawData
     & $release -Mode Verify -Directory $temp -Channel preview -TrustedSignerSha256 $pin -MinimumSequence 2
+    $install = @{
+        Mode = 'Install'; Directory = $temp; Channel = 'preview'
+        TrustedSignerSha256 = $pin; MinimumSequence = 2; InstallRole = 'Teacher'
+    }
+    if ($IsWindows -and [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64') {
+        & $release @install -WhatIf
+        Assert-Rejected { & $release @install -TrustedSignerSha256 ('1' * 64) -WhatIf } 'trusted pin'
+        Assert-Rejected { & $release @install -MinimumSequence 3 -WhatIf } 'rollback'
+    } else {
+        Assert-Rejected { & $release @install -WhatIf } '64-bit x64 Windows'
+    }
     Assert-Rejected { & $release -Mode Verify -Directory $temp -Channel preview -TrustedSignerSha256 ('1' * 64) -MinimumSequence 2 } 'trusted pin'
     & $release -Mode verify -Directory $temp -Channel pReViEw -TrustedSignerSha256 $pin -MinimumSequence 2
     Assert-Rejected { & $release -Mode Verify -Directory $temp -Channel stable -TrustedSignerSha256 $pin -MinimumSequence 2 } 'channel'

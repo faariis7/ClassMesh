@@ -1,7 +1,7 @@
-# Requires PowerShell 7. This tool stages and verifies releases without installing them.
-[CmdletBinding()]
+# Requires PowerShell 7. Discovery stages a release and Install is explicit.
+[CmdletBinding(SupportsShouldProcess)]
 param(
-    [Parameter(Mandatory)][ValidateSet('Sign','Verify','Discover')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('Sign','Verify','Discover','Install')][string]$Mode,
     [Parameter(Mandatory)][string]$Directory,
     [Parameter(Mandatory)][ValidateSet('preview','stable')][string]$Channel,
     [long]$MinimumSequence,
@@ -11,6 +11,7 @@ param(
     [Security.Cryptography.X509Certificates.X509Certificate2]$SigningCertificate,
     [uri]$BaseUri,
     [ValidateSet('Teacher','Student')][string]$InstalledRole,
+    [ValidateSet('Teacher','Student')][string]$InstallRole,
     [string]$TimestampSignerSha256
 )
 Set-StrictMode -Version Latest
@@ -103,6 +104,15 @@ function Get-ReleaseDownload {
     Write-CreateOnly $Path $bytes
 }
 
+if ($operation -ceq 'install') {
+    if (-not $IsWindows -or -not [Environment]::Is64BitProcess -or
+        [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
+        throw 'Installation requires 64-bit PowerShell 7 on 64-bit x64 Windows.'
+    }
+    if (-not $InstallRole) { throw 'Specify -InstallRole Teacher or Student.' }
+} elseif ($InstallRole) {
+    throw '-InstallRole requires Install mode.'
+}
 if ($InstalledRole -and ($operation -cne 'verify' -or -not $IsWindows -or -not [Environment]::Is64BitProcess)) {
     throw 'Installed identity verification requires Verify mode and 64-bit Windows PowerShell 7'
 }
@@ -145,7 +155,44 @@ if ($operation -ceq 'sign') {
 if ($MinimumSequence -lt 1 -or $TrustedSignerSha256 -notmatch '^[0-9a-f]{64}$') {
     throw 'A protected minimum sequence and independently trusted signer pin are required'
 }
-if ($operation -ceq 'verify') {
+if ($operation -ceq 'install') {
+    $root = (Get-MvpBundleDirectory $Directory).FullName
+    $role = if ($InstallRole -eq 'Teacher') { 'Teacher' } else { 'Student' }
+    $package = Join-Path $root "ClassMesh$role-x64.msi"
+    # Keep write/delete sharing denied through signature and digest verification
+    # and until Windows Installer returns from opening the same local package.
+    $lease = [IO.File]::Open($package, 'Open', 'Read', 'Read')
+    try {
+        $release = Read-InstallerSignedManifest $root
+        $receipt = Test-InstallerReleaseFiles $root $release
+        if (-not $PSCmdlet.ShouldProcess("ClassMesh $role $Channel $($release.version)", 'Install verified MSI')) { return }
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Run the verified installation from an elevated PowerShell session.'
+        }
+        $log = Join-Path $root ("ClassMesh-$role-" + [Guid]::NewGuid().ToString('N') + '.log')
+        Write-Host "Windows Installer log: $log"
+        $installer = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
+        $process = Start-Process -FilePath $installer -ArgumentList "/i `"$package`" /passive /norestart /L*v `"$log`"" -Wait -PassThru
+        switch ($process.ExitCode) {
+            0 {
+                $verifyImage = if ($Channel -ceq 'stable') {
+                    { param($InstalledPath) Assert-StablePackageSignature $InstalledPath }
+                }
+                Test-InstalledRolePayload $receipt $role $verifyImage
+            }
+            3010 {
+                Write-Host 'Windows Installer completed. Restart Windows and run Verify -InstalledRole before starting ClassMesh.'
+                exit 3010
+            }
+            1618 { throw 'Another Windows Installer operation is running. Wait for it to finish, then retry.' }
+            default { throw "Windows Installer exited with code $($process.ExitCode). Inspect $log before retrying." }
+        }
+    } finally {
+        $lease.Dispose()
+    }
+} elseif ($operation -ceq 'verify') {
     $root = (Get-MvpBundleDirectory $Directory).FullName
     $release = Read-InstallerSignedManifest $root
     $receipt = Test-InstallerReleaseFiles $root $release
