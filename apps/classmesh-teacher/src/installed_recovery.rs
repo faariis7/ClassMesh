@@ -192,11 +192,7 @@ mod windows {
                 {
                     Ok(next) => {
                         let hello = &next.session.established.negotiated;
-                        match preflight_control_route(
-                            next.route,
-                            &next.session,
-                            &next.authorization,
-                        ) {
+                        match preflight_installed_route(&next) {
                             Ok(()) if (next.clock)() != u64::MAX => return Ok(Some(next)),
                             Err(SessionError::NotNegotiated)
                                 if hello.role == classmesh_protocol::ControlRole::Teacher
