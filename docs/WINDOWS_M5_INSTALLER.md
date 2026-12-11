@@ -43,8 +43,8 @@ signer and independent approvals. It accepts the existing bounded
 
 ## Administration
 
-For a signed release staged by Discover, use
-`windows-release-manifest.ps1 -Mode Install -InstallRole Teacher` or `Student`
+For a signed release staged by Discover, use the helper from the kit’s `update` directory.
+Run `windows-release-manifest.ps1 -Mode Install -InstallRole Teacher` or `Student`
 with the same release directory, channel, protected minimum sequence and
 independent signing pins. Add `-WhatIf` to verify the package before starting
 Windows Installer. Keep the package and generated Windows Installer log in an

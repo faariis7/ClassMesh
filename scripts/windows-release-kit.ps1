@@ -18,6 +18,13 @@ foreach ($name in @('classmesh-windows-mvp-x64.zip','classmesh-windows-mvp-x64.z
     Copy-Item -LiteralPath (Join-Path $MvpDir $name) -Destination $mvp
 }
 
+$update = (New-Item -ItemType Directory -Path (Join-Path $out 'update')).FullName
+foreach ($name in @('windows-release-manifest.ps1','phase13-release-manifest.ps1',
+        'release-cms-signing.ps1','windows-mvp-common.ps1','windows-release-profile.ps1',
+        'windows-release-authenticode.ps1')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $update
+}
+
 # Release tool only. Use the pinned upstream executable archive rather than a remote install script.
 $toolVersion = '0.5.10'
 $asset = 'cargo-cyclonedx-x86_64-pc-windows-msvc.zip'
