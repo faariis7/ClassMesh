@@ -44,7 +44,8 @@ function Invoke-SetupTool([string]$Path, [string[]]$Arguments, [string]$Recovery
 }
 
 $folder = if ($Channel -eq 'Preview') { 'ClassMesh Preview' } else { 'ClassMesh' }
-$installed = Join-Path $env:ProgramFiles "$folder\$Role"
+$programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+$installed = Join-Path $programFiles "$folder\$Role"
 $identityRole = if ($Role -eq 'Teacher') { 'teacher' } else { 'student-device' }
 
 if ($Step -eq 'Request') {
