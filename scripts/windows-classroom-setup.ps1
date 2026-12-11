@@ -66,15 +66,18 @@ if ($Step -eq 'Check') {
         )
         return
     }
+    $service = Get-Service -Name 'ClassMeshService' -ErrorAction SilentlyContinue
+    if ($null -ne $service -and $service.Status -eq 'Running') {
+        Write-Host 'Student Service reports Running. Sign in on Student and run Teacher Check for authenticated QUIC and command capability.'
+        return
+    }
+    if ($null -ne $service -and $service.Status -ne 'Stopped') {
+        throw "Student Service reports $($service.Status). Wait for it to finish transitioning, then rerun Check."
+    }
     Invoke-SetupTool (Join-Path $installed 'classmesh-trusted-provision.exe') @('--verify-startup') (
         'Use the approved procedure to publish the exact Student enrollment and runtime configuration.'
     )
-    $service = Get-Service -Name 'ClassMeshService' -ErrorAction SilentlyContinue
-    if ($null -eq $service -or $service.Status -ne 'Running') {
-        throw 'Student startup configuration verified. Use the approved SCM procedure to register and start the Student Service.'
-    }
-    Write-Host 'Student startup configuration verified and Service reports Running. Sign in on Student, then use Teacher Check to verify enrolled QUIC and command capability.'
-    return
+    throw 'Student startup configuration verified offline. Use the approved SCM procedure to register and start the Student Service.'
 }
 
 if ($Step -eq 'QualifyService') {
