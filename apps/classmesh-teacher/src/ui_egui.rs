@@ -190,6 +190,7 @@ pub enum TeacherUiControlEvent {
     InstalledConnected(u64, TeacherInteractionUiContext),
     Recovering,
     WaitingForWorker,
+    RecoveryPaused,
     RecoveryFailed(&'static str),
 }
 
@@ -274,7 +275,7 @@ pub async fn pump_authenticated_playback_once(
 pub struct TeacherUiControlBridge {
     events: Receiver<TeacherUiControlEvent>,
     actions: SyncSender<TeacherUiAction>,
-    shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    lifecycle: Option<std::sync::Arc<crate::installed_recovery::InstalledTeacherLifecycle>>,
 }
 
 impl TeacherUiControlBridge {
@@ -286,25 +287,27 @@ impl TeacherUiControlBridge {
         Self {
             events,
             actions,
-            shutdown: None,
+            lifecycle: None,
         }
     }
 }
 
 impl TeacherUiControlBridge {
-    pub(crate) fn cancel_on_drop(
+    pub(crate) fn with_installed_lifecycle(
         mut self,
-        signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        lifecycle: std::sync::Arc<crate::installed_recovery::InstalledTeacherLifecycle>,
     ) -> Self {
-        self.shutdown = Some(signal);
+        self.lifecycle = Some(lifecycle);
         self
     }
 }
 
 impl Drop for TeacherUiControlBridge {
     fn drop(&mut self) {
-        if let Some(signal) = &self.shutdown {
-            signal.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle
+                .shutdown
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -335,6 +338,7 @@ pub struct TeacherEguiShell {
     installed_message_target: Option<InstalledMessageTarget>,
     installed_generation: u64,
     recovery_status: Option<&'static str>,
+    retry_available: bool,
     command_status: BTreeMap<u64, (u64, Option<TeacherInteractionState>)>,
 }
 
@@ -366,6 +370,7 @@ impl Default for TeacherEguiShell {
             installed_message_target: None,
             installed_generation: 0,
             recovery_status: None,
+            retry_available: false,
             command_status: BTreeMap::new(),
         }
     }
@@ -401,6 +406,7 @@ impl TeacherEguiShell {
             installed_message_target: None,
             installed_generation: 0,
             recovery_status: None,
+            retry_available: false,
             command_status: BTreeMap::new(),
         }
     }
@@ -409,8 +415,17 @@ impl TeacherEguiShell {
     /// Replacing the runtime invalidates the previous session immediately.
     pub fn attach_control_bridge(&mut self, bridge: TeacherUiControlBridge) {
         self.pending_action = None;
+        self.retry_available = false;
         self.clear_teacher_interaction_context();
         self.control_bridge = Some(bridge);
+        if self
+            .installed_message_target
+            .as_ref()
+            .is_some_and(|target| target.session == 0)
+            && self.show_installed_target(PresenceState::Connecting)
+        {
+            self.recovery_status = Some("Connecting securely to Student…");
+        }
     }
 
     /// A result received after revocation or disconnect is not an authenticated
@@ -484,6 +499,7 @@ impl TeacherEguiShell {
                     self.admit_installed_connection(generation, context);
                 }
                 Ok(TeacherUiControlEvent::Recovering) => {
+                    self.retry_available = false;
                     self.pending_action = None;
                     self.disconnect_preserving_command_history();
                     self.show_installed_target(PresenceState::ControlRecovering);
@@ -494,7 +510,16 @@ impl TeacherEguiShell {
                         "Student Service reached. Check Windows sign-in and Student permissions.",
                     );
                 }
+                Ok(TeacherUiControlEvent::RecoveryPaused) => {
+                    self.pending_action = None;
+                    self.disconnect_preserving_command_history();
+                    self.recovery_status = Some(
+                        "Student unavailable. Check the network, Student Service and Windows sign-in.",
+                    );
+                    self.retry_available = true;
+                }
                 Ok(TeacherUiControlEvent::RecoveryFailed(message)) => {
+                    self.retry_available = false;
                     self.pending_action = None;
                     self.disconnect_preserving_command_history();
                     self.recovery_status = Some(message);
@@ -618,6 +643,7 @@ impl TeacherEguiShell {
             self.set_teacher_interaction_context(context);
             self.installed_generation = generation;
             self.recovery_status = None;
+            self.retry_available = false;
         }
     }
 
@@ -1332,6 +1358,16 @@ impl eframe::App for TeacherEguiShell {
             ui.small(self.recovery_status.unwrap_or_else(|| {
                 control_connection_label(self.teacher_interaction_context.as_ref())
             }));
+            if self.retry_available
+                && let Some(lifecycle) = self
+                    .control_bridge
+                    .as_ref()
+                    .and_then(|bridge| bridge.lifecycle.as_ref())
+                && ui.button("Retry connection").clicked()
+            {
+                lifecycle.retry.notify_one();
+                self.retry_available = false;
+            }
             for (&request_id, &(session_id, state)) in self.command_status.iter().rev().take(3) {
                 ui.small(command_evidence_label(
                     session_id,
@@ -1384,9 +1420,6 @@ pub(crate) fn run_teacher_window(
                 installed_message_target: target,
                 ..Default::default()
             };
-            if app.show_installed_target(PresenceState::Connecting) {
-                app.recovery_status = Some("Connecting securely to Student…");
-            }
             app.attach_control_bridge(bridge);
             Ok(Box::new(app))
         }),
@@ -2365,13 +2398,12 @@ mod tests {
             ..Default::default()
         };
         app.installed_message_target.as_mut().unwrap().session = 0;
-        assert!(app.show_installed_target(PresenceState::Connecting));
+        app.attach_control_bridge(TeacherUiControlBridge::new(rx, actions));
         assert_eq!(
             app.classroom.rows()[0].health.presence,
             PresenceState::Connecting
         );
         assert!(app.installed_message_route().is_none());
-        app.attach_control_bridge(TeacherUiControlBridge::new(rx, actions));
         tx.try_send(TeacherUiControlEvent::InstalledConnected(
             1,
             context.clone(),
@@ -2403,10 +2435,10 @@ mod tests {
         assert_eq!(app.installed_generation, 2);
         assert!(app.teacher_interaction_context.is_some());
         assert!(app.recovery_status.is_none());
-        tx.try_send(TeacherUiControlEvent::RecoveryFailed("Student unavailable"))
-            .unwrap();
+        tx.try_send(TeacherUiControlEvent::RecoveryPaused).unwrap();
         app.poll_control_bridge();
         assert!(app.installed_message_route().is_none());
+        assert!(app.retry_available);
         assert_eq!(
             app.classroom.rows()[0].health.presence,
             PresenceState::Offline

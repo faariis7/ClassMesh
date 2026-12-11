@@ -408,7 +408,7 @@ pub fn run_teacher_ui_with_enrolled_control(
 /// Installed Live Mode and the read-only startup probe share the same
 /// protected producer and preflight. Both preserve the same QUIC runtime.
 pub fn run_installed_teacher(check_only: bool) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::installed_recovery::run_installed_recovery;
+    use crate::installed_recovery::{InstalledTeacherLifecycle, run_installed_recovery};
     use crate::trusted_startup::InstalledTeacherStartup;
     use classmesh_control::quic::DEFAULT_RECONNECT_POLICY;
 
@@ -461,18 +461,18 @@ pub fn run_installed_teacher(check_only: bool) -> Result<(), Box<dyn std::error:
         session: 0,
         display_name,
     };
-    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let cancellation = std::sync::Arc::clone(&shutdown);
+    let lifecycle = std::sync::Arc::new(InstalledTeacherLifecycle::default());
+    let owner_lifecycle = std::sync::Arc::clone(&lifecycle);
     let (bridge, thread) = start_runtime_thread(move |events, actions| {
         runtime.block_on(run_installed_recovery(
             startup,
             events,
             actions,
-            cancellation,
+            owner_lifecycle,
         ))
     })
     .map_err(EnrolledTeacherUiLaunchError::ThreadSpawn)?;
-    let bridge = bridge.cancel_on_drop(shutdown);
+    let bridge = bridge.with_installed_lifecycle(lifecycle);
     run_native_window(bridge, thread, Some(target))?;
     Ok(())
 }

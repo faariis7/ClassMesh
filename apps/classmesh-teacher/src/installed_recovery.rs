@@ -29,7 +29,7 @@ impl RetryBudget {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::run_installed_recovery;
+pub(crate) use windows::{InstalledTeacherLifecycle, run_installed_recovery};
 
 #[cfg(windows)]
 mod windows {
@@ -59,6 +59,12 @@ mod windows {
 
     const RECOVERY_WINDOW: Duration = Duration::from_secs(40);
 
+    #[derive(Debug, Default)]
+    pub(crate) struct InstalledTeacherLifecycle {
+        pub(crate) shutdown: AtomicBool,
+        pub(crate) retry: tokio::sync::Notify,
+    }
+
     fn can_recover(error: &SessionError) -> bool {
         match error {
             SessionError::Receive(error) => {
@@ -84,7 +90,7 @@ mod windows {
         startup: InstalledTeacherStartup,
         events: SyncSender<TeacherUiControlEvent>,
         mut actions: Receiver<TeacherUiAction>,
-        shutdown: Arc<AtomicBool>,
+        lifecycle: Arc<InstalledTeacherLifecycle>,
     ) -> Result<(), SessionError> {
         let mut generation = 0_u64;
         let mut budget = RetryBudget::default();
@@ -93,7 +99,7 @@ mod windows {
             let Some(prepared) = wait_for_student(
                 &startup,
                 &events,
-                &shutdown,
+                &lifecycle,
                 &mut budget,
                 deadline,
                 generation == 0,
@@ -134,7 +140,7 @@ mod windows {
             )
             .await;
             drop(endpoint);
-            if shutdown.load(Ordering::Acquire) {
+            if lifecycle.shutdown.load(Ordering::Acquire) {
                 return result;
             }
             let Err(error) = result else {
@@ -172,84 +178,94 @@ mod windows {
     async fn wait_for_student(
         startup: &InstalledTeacherStartup,
         events: &SyncSender<TeacherUiControlEvent>,
-        shutdown: &AtomicBool,
+        lifecycle: &InstalledTeacherLifecycle,
         budget: &mut RetryBudget,
-        deadline: tokio::time::Instant,
-        initial: bool,
+        mut deadline: tokio::time::Instant,
+        mut immediate: bool,
     ) -> Result<Option<PreparedTeacher>, SessionError> {
-        let attempt = async {
-            let mut first = initial;
-            while let Some(delay) = budget.next_delay() {
-                if !std::mem::take(&mut first) {
-                    tokio::time::sleep(delay).await;
+        loop {
+            let outcome = tokio::select! {
+                biased;
+                _ = window_closed(&lifecycle.shutdown) => return Ok(None),
+                outcome = tokio::time::timeout_at(
+                    deadline,
+                    connect_with_budget(startup, events, budget, immediate),
+                ) => outcome,
+            };
+            match outcome {
+                Ok(Ok(Some(next))) => return Ok(Some(next)),
+                Ok(Err(error)) => {
+                    send_window_event(
+                        events,
+                        TeacherUiControlEvent::RecoveryFailed(
+                            "Student connection rejected. Verify enrollment, roster policy and certificates.",
+                        ),
+                    )?;
+                    return Err(error);
                 }
-                match startup
-                    .connect(RecoveryPolicy {
-                        max_attempts: 1,
-                        ..DEFAULT_RECONNECT_POLICY
-                    })
-                    .await
-                {
-                    Ok(next) => {
-                        let hello = &next.session.established.negotiated;
-                        match preflight_installed_route(&next) {
-                            Ok(()) if (next.clock)() != u64::MAX => return Ok(Some(next)),
-                            Err(SessionError::NotNegotiated)
-                                if hello.role == classmesh_protocol::ControlRole::Teacher
-                                    && hello.version.major == 0
-                                    && hello.version.minor >= 8 =>
-                            {
-                                next.session
-                                    .connection
-                                    .close(0u32.into(), b"Teacher waiting for current Worker");
-                                send_window_event(events, TeacherUiControlEvent::WaitingForWorker)?;
-                            }
-                            Err(error) => return Err(error),
-                            Ok(()) => {
-                                return Err(SessionError::Recovery(
-                                    "Protected Teacher policy changed or expired during connection"
-                                        .into(),
-                                ));
-                            }
+                Ok(Ok(None)) | Err(_) => {
+                    send_window_event(events, TeacherUiControlEvent::RecoveryPaused)?;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = window_closed(&lifecycle.shutdown) => return Ok(None),
+                _ = lifecycle.retry.notified() => {}
+            }
+            *budget = RetryBudget::default();
+            deadline = tokio::time::Instant::now() + RECOVERY_WINDOW;
+            immediate = true;
+            send_window_event(events, TeacherUiControlEvent::Recovering)?;
+        }
+    }
+
+    async fn connect_with_budget(
+        startup: &InstalledTeacherStartup,
+        events: &SyncSender<TeacherUiControlEvent>,
+        budget: &mut RetryBudget,
+        mut first: bool,
+    ) -> Result<Option<PreparedTeacher>, SessionError> {
+        while let Some(delay) = budget.next_delay() {
+            if !std::mem::take(&mut first) {
+                tokio::time::sleep(delay).await;
+            }
+            match startup
+                .connect(RecoveryPolicy {
+                    max_attempts: 1,
+                    ..DEFAULT_RECONNECT_POLICY
+                })
+                .await
+            {
+                Ok(next) => {
+                    let hello = &next.session.established.negotiated;
+                    match preflight_installed_route(&next) {
+                        Ok(()) if (next.clock)() != u64::MAX => return Ok(Some(next)),
+                        Err(SessionError::NotNegotiated)
+                            if hello.role == classmesh_protocol::ControlRole::Teacher
+                                && hello.version.major == 0
+                                && hello.version.minor >= 8 =>
+                        {
+                            next.session
+                                .connection
+                                .close(0u32.into(), b"Teacher waiting for current Worker");
+                            send_window_event(events, TeacherUiControlEvent::WaitingForWorker)?;
+                        }
+                        Err(error) => return Err(error),
+                        Ok(()) => {
+                            return Err(SessionError::Recovery(
+                                "Protected Teacher policy changed or expired during connection"
+                                    .into(),
+                            ));
                         }
                     }
-                    Err(error)
-                        if matches!(error.downcast_ref::<HandshakeError>(),
-                        Some(HandshakeError::Transport(transport)) if transport.can_reconnect()) => {
-                    }
-                    Err(error) => return Err(SessionError::Recovery(error.to_string())),
                 }
-            }
-            Ok(None)
-        };
-        let outcome = tokio::select! {
-            biased;
-            _ = window_closed(shutdown) => return Ok(None),
-            outcome = tokio::time::timeout_at(deadline, attempt) => outcome,
-        };
-        match outcome {
-            Ok(Ok(Some(next))) => Ok(Some(next)),
-            Ok(Err(error)) => {
-                send_window_event(
-                    events,
-                    TeacherUiControlEvent::RecoveryFailed(
-                        "Student connection rejected. Verify enrollment, roster policy and certificates.",
-                    ),
-                )?;
                 Err(error)
-            }
-            Ok(Ok(None)) | Err(_) => {
-                send_window_event(
-                    events,
-                    TeacherUiControlEvent::RecoveryFailed(
-                        "Student unavailable. Check the network, Student Service and Windows sign-in.",
-                    ),
-                )?;
-                Err(SessionError::Recovery(
-                    "Student connect deadline exhausted".into(),
-                ))
+                    if matches!(error.downcast_ref::<HandshakeError>(),
+                    Some(HandshakeError::Transport(transport)) if transport.can_reconnect()) => {}
+                Err(error) => return Err(SessionError::Recovery(error.to_string())),
             }
         }
+        Ok(None)
     }
 }
 
