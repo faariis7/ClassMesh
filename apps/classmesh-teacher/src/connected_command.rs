@@ -964,7 +964,7 @@ mod authenticated_quic_tests {
         client_roots.add(client_cert.clone())?;
         let verifier = WebPkiClientVerifier::builder_with_provider(
             Arc::new(client_roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         )
         .build()?;
         let server = Endpoint::server(
@@ -977,7 +977,7 @@ mod authenticated_quic_tests {
         let certified_key = CertifiedKey::from_der(
             vec![client_cert],
             client_key.into(),
-            &rustls::crypto::ring::default_provider(),
+            &rustls::crypto::aws_lc_rs::default_provider(),
         )?;
         let mut client = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
         client.set_default_client_config(enrolled_client_config(

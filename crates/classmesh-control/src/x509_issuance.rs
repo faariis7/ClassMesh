@@ -226,7 +226,7 @@ mod tests {
         let issuer = authority();
         let mut roots = RootCertStore::empty();
         roots.add(issuer.der().clone()).expect("enrollment root");
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let client_verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider.clone())
                 .build()

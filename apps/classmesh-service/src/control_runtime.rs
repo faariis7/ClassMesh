@@ -4325,7 +4325,7 @@ fn build_endpoint(
             .map_err(|_| "machine identity contains an invalid client trust root".to_owned())?;
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
         .build()
         .map_err(|error| format!("client certificate verifier creation failed: {error}"))?;

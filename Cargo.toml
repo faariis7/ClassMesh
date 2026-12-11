@@ -26,6 +26,10 @@ license = "UNLICENSED"
 rust-version = "1.88"
 version = "0.0.1"
 
+[workspace.dependencies]
+quinn = { version = "0.11.12", default-features = false, features = ["bloom", "log", "runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

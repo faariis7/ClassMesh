@@ -270,7 +270,7 @@ fn student_cycle_reloads_real_identity_and_rejects_untrusted_results() {
         .unwrap();
     let verifier = WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .unwrap();

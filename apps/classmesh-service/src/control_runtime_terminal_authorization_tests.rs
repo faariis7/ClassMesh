@@ -103,12 +103,12 @@ fn loopback_fixture(
         credentials: BTreeMap::from([(fingerprint, CredentialRecord::active(fingerprint, 1))]),
     };
     initial.upsert(teacher.clone()).unwrap();
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let mut teacher_roots = RootCertStore::empty();
     teacher_roots.add(teacher_der.clone()).unwrap();
     let verifier = WebPkiClientVerifier::builder_with_provider(
         Arc::new(teacher_roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .unwrap();

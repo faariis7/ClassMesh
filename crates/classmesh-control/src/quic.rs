@@ -111,7 +111,7 @@ pub fn server_config_with_certificate(
     certificate_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -135,7 +135,7 @@ pub fn server_config_with_certificate(
 pub fn client_config_with_roots(
     roots: RootCertStore,
 ) -> Result<ClientConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -161,7 +161,7 @@ pub fn enrolled_server_config(
     private_key: PrivateKeyDer<'static>,
     client_cert_verifier: Arc<dyn ClientCertVerifier>,
 ) -> Result<ServerConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -186,7 +186,7 @@ pub fn enrolled_server_config_with_resolver(
     server_cert_resolver: Arc<dyn ResolvesServerCert>,
     client_cert_verifier: Arc<dyn ClientCertVerifier>,
 ) -> Result<ServerConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -210,7 +210,7 @@ pub fn enrolled_client_config(
     roots: RootCertStore,
     client_cert_resolver: Arc<dyn ResolvesClientCert>,
 ) -> Result<ClientConfig, ControlTransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ControlTransportError::Configuration(error.to_string()))?
@@ -733,7 +733,7 @@ mod tests {
 
         let mut client_roots = RootCertStore::empty();
         client_roots.add(client_certificate.clone())?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider)
                 .build()
@@ -765,7 +765,7 @@ mod tests {
 
         let mut server_roots = RootCertStore::empty();
         server_roots.add(server_certificate)?;
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let certified_key = CertifiedKey::from_der(
             vec![client_certificate],
             client_private_key.into(),
@@ -837,13 +837,13 @@ mod tests {
 
         let mut client_roots = RootCertStore::empty();
         client_roots.add(client_certificate.clone())?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider)
                 .build()
                 .map_err(|error| error.to_string())?;
 
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let server_certified_key = CertifiedKey::from_der(
             vec![server_certificate.clone()],
             server_private_key.into(),
@@ -858,7 +858,7 @@ mod tests {
         let mut server_roots = RootCertStore::empty();
         server_roots.add(server_certificate)?;
 
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let certified_key = CertifiedKey::from_der(
             vec![client_certificate],
             client_private_key.into(),
@@ -898,7 +898,7 @@ mod tests {
         let trusted_client_certificate = CertificateDer::from(trusted_client.cert);
         let mut client_roots = RootCertStore::empty();
         client_roots.add(trusted_client_certificate)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider)
                 .build()
@@ -944,7 +944,7 @@ mod tests {
 
         let mut client_roots = RootCertStore::empty();
         client_roots.add(trusted_client_certificate)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider)
                 .build()
@@ -962,7 +962,7 @@ mod tests {
 
         let mut server_roots = RootCertStore::empty();
         server_roots.add(server_certificate)?;
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let certified_key = CertifiedKey::from_der(
             vec![untrusted_client_certificate],
             untrusted_client_private_key.into(),

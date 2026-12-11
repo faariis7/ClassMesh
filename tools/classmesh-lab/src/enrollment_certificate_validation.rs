@@ -56,7 +56,7 @@ pub fn validate_signed_result(
         .cloned()
         .map(CertificateDer::from)
         .collect();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let now = UnixTime::since_unix_epoch(Duration::from_millis(now_unix_ms));
     match role {
         EnrollmentCliRole::Teacher => {

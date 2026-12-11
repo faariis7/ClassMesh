@@ -167,7 +167,7 @@ fn validate_policy(bytes: &[u8], epoch: u64, now: u64) -> StartupResult<Validate
     issuer.add(CertificateDer::from(config.teacher_enrollment_ca_der))?;
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(issuer),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()?;
     verifier.verify_client_cert(
@@ -503,7 +503,7 @@ mod tests {
             PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
             rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(server_roots),
-                Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             )
             .build()
             .unwrap(),

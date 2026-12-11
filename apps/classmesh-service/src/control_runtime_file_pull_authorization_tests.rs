@@ -82,11 +82,11 @@ fn run_case(scenario: Scenario) {
             };
             initial.upsert(teacher.clone()).unwrap();
             let authorization = LiveAuthorizationStore::new(initial.clone());
-            let provider = rustls::crypto::ring::default_provider();
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
             let mut teacher_roots = RootCertStore::empty();
             teacher_roots.add(teacher_der.clone()).unwrap();
             let verifier = WebPkiClientVerifier::builder_with_provider(
-                Arc::new(teacher_roots), Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(teacher_roots), Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             ).build().unwrap();
             let server_key = CertifiedKey::from_der(
                 vec![server_der.clone()],
